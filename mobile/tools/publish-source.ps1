@@ -46,7 +46,9 @@ try {
         Write-Host 'The published source is already up to date.'
     } else {
         $message = 'Update ' + (Get-Date -Format 'yyyy-MM-dd')
-        $commit = if ($parent) { git commit-tree $tree -p $parent -m $message } else { git commit-tree $tree -m $message }
+        # Co-author trailer: GitHub shows Claude as a contributor from this line (the same trailer the Dongning repo uses).
+        $trailer = 'Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>'
+        $commit = if ($parent) { git commit-tree $tree -p $parent -m $message -m $trailer } else { git commit-tree $tree -m $message -m $trailer }
         if ($LASTEXITCODE -ne 0) { throw 'commit-tree failed' }
         git update-ref refs/heads/public $commit
         Write-Host "Snapshot $commit ($message)"
