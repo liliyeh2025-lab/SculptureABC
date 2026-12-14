@@ -219,7 +219,7 @@ bool createContext(AppState& app, std::string& error) {
         error = std::string("missing GL function ") + missing;
         return false;
     }
-    // Upstream's renderer: its own function table, with GLES 3.0 / WebGL2 stand-ins (render/GLCompat.h).
+    // Upstream's renderer: its own function table, on its GLES 3.0 / WebGL2 tier (render/GLCompat.h).
     if (const char* missing = sculpture::loadUpstreamGL([](const char* name) {
             return reinterpret_cast<gl::GenericProc>(SDL_GL_GetProcAddress(name));
         }, mgl::isES())) {

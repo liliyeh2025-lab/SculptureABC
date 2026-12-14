@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/Decimate.h"
 
+#include "core/OpControl.h"
+
 #include <algorithm>
 #include <cmath>
 #include <queue>
@@ -52,7 +54,7 @@ uint64_t edgeKey(uint32_t a, uint32_t b) {
 
 } // namespace
 
-Mesh decimate(const Mesh& src, size_t targetTriangles, bool keepMasked) {
+Mesh decimate(const Mesh& src, size_t targetTriangles, bool keepMasked, size_t maxValence) {
     const size_t nv = src.vertexCount();
     const size_t nt = src.triangleCount();
     targetTriangles = std::max<size_t>(targetTriangles, 4);
@@ -150,9 +152,14 @@ Mesh decimate(const Mesh& src, size_t targetTriangles, bool keepMasked) {
     };
 
     size_t liveFaces = nt;
+    size_t pops = 0;
     while (liveFaces > targetTriangles && !heap.empty()) {
         const Candidate c = heap.top();
         heap.pop();
+        if ((++pops & 0x3FF) == 0) { // (cancel point and progress for an MCP call, core/OpControl.h)
+            if (opCancelled()) return src;
+            opProgress(float(nt - liveFaces) / float(std::max<size_t>(nt - targetTriangles, 1)), "Decimating");
+        }
         const uint32_t u = c.from, v = c.to;
         if (!vAlive[u] || !vAlive[v] || version[u] != c.fromVersion || version[v] != c.toVersion) continue;
         if (uvSeam[u] || locked[u]) continue;
@@ -175,6 +182,11 @@ Mesh decimate(const Mesh& src, size_t targetTriangles, bool keepMasked) {
             else ++common, ++i, ++j;
         }
         if (common != shared.size()) continue;
+        // Valence cap: on flat or evenly curved areas every collapse costs the same, so one vertex can swallow its
+        // whole neighbourhood; each collapse then rescans and re-pushes a fan of thousands (minutes and gigabytes
+        // on a 1M-triangle Part, figure_pose_bench) and the result is slivers. v gets both neighbourhoods; a vertex
+        // already past the cap may still shrink.
+        if (maxValence && nbrU.size() + nbrV.size() - common - 2 > std::max(maxValence, nbrV.size())) continue;
 
         // Reject collapses that flip or degenerate surrounding triangles.
         bool ok = true;
@@ -250,7 +262,7 @@ Mesh decimate(const Mesh& src, size_t targetTriangles, bool keepMasked) {
         }
         out.triangles.push_back(t);
         // Surviving faces keep their group, visibility and (updated) corner UVs.
-        if (src.polygroups.size() == nt) out.polygroups.push_back(src.polygroups[f]);
+        if (src.facegroups.size() == nt) out.facegroups.push_back(src.facegroups[f]);
         if (src.hidden.size() == nt) out.hidden.push_back(src.hidden[f]);
         if (!FUV.empty()) out.uvs.insert(out.uvs.end(), FUV.begin() + std::ptrdiff_t(f) * 3, FUV.begin() + std::ptrdiff_t(f) * 3 + 3);
     }
@@ -286,7 +298,9 @@ std::vector<Mesh> generateLods(const Mesh& src, int levels, float ratio) {
     lods.push_back(src);
     for (int i = 1; i < levels; ++i) {
         size_t target = static_cast<size_t>(std::llround(double(lods.back().triangleCount()) * ratio));
+        OpProgressWindow window(float(i - 1) / float(levels - 1), 1.0f / float(levels - 1));
         lods.push_back(decimate(lods.back(), target));
+        if (opCancelled()) break; // (the caller checks too: the chain is then incomplete)
     }
     return lods;
 }

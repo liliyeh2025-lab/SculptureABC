@@ -3,13 +3,14 @@
 //
 // Read-only spatial queries on a fixed surface, safe to call from many threads at once (core/BVH.h is the
 // sculpting BVH: refittable, but its queries share scratch buffers). Used by QRemesh (snapping the new
-// quads onto the sculpt) and ProjectAll (shooting rays at the source SubTools), plus the deviation
+// quads onto the sculpt) and ProjectAll (shooting rays at the source Parts), plus the deviation
 // (Hausdorff) measure the tests and the status line report.
 #pragma once
 
 #include "core/Mesh.h"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace sf {
@@ -29,7 +30,9 @@ public:
         uint32_t first = 0; // leaf: first index into order(); inner: left child (right = first + 1)
         uint32_t count = 0; // > 0 for leaves
     };
-    void build(const std::vector<AABB>& boxes);
+    // `stop` (optional) is asked between the tree's top levels and the subtree rounds; false leaves the tree empty and
+    // returns false (Cancel during a remesh of a dense sculpt: the build is half a second at 5M triangles).
+    bool build(const std::vector<AABB>& boxes, const std::function<bool()>& stop = {});
     const std::vector<Node>& nodes() const { return nodes_; }
     const std::vector<uint32_t>& order() const { return order_; }
     bool empty() const { return nodes_.empty(); }
@@ -39,18 +42,26 @@ private:
     std::vector<uint32_t> order_;
 };
 
+// Accept only triangles that face along `dir`: dot(triangle normal, dir) > minDot (both unit length). A rejected triangle
+// is skipped, so a query goes on to the nearest accepted one (Project Detail: the far wall of a crevice faces back).
+struct FacingFilter {
+    glm::vec3 dir{0.0f};
+    float minDot = 0.0f;
+};
+
 class TriangleBVH {
 public:
     // Takes the triangles to query (hidden ones should be left out by the caller).
-    void build(std::vector<glm::vec3> positions, std::vector<glm::uvec3> triangles);
+    bool build(std::vector<glm::vec3> positions, std::vector<glm::uvec3> triangles, const std::function<bool()>& stop = {});
     void build(const Mesh& mesh) { build(mesh.positions, mesh.triangles); }
     bool empty() const { return bvh_.empty(); }
 
     // Closest surface point within `maxDistance` of `p`.
-    bool closestPoint(const glm::vec3& p, float maxDistance, SurfaceHit& hit) const;
+    bool closestPoint(const glm::vec3& p, float maxDistance, SurfaceHit& hit, const FacingFilter* facing = nullptr) const;
     // Nearest hit along the ray (either side of a triangle) with 0 <= t <= maxT; `dir` need not be unit
-    // length (t is in its units).
-    bool raycast(const glm::vec3& origin, const glm::vec3& dir, float maxT, SurfaceHit& hit) const;
+    // length (t is in its units). `facing`: only triangles it accepts count.
+    bool raycast(const glm::vec3& origin, const glm::vec3& dir, float maxT, SurfaceHit& hit,
+                 const FacingFilter* facing = nullptr) const;
 
     const std::vector<glm::vec3>& positions() const { return positions_; }
     const std::vector<glm::uvec3>& triangles() const { return triangles_; }
@@ -62,7 +73,7 @@ private:
     FlatBVH bvh_;
 };
 
-// Closest points on a set of line segments (mesh boundaries, polygroup borders).
+// Closest points on a set of line segments (mesh boundaries, face group borders).
 class SegmentBVH {
 public:
     void build(std::vector<glm::vec3> a, std::vector<glm::vec3> b);

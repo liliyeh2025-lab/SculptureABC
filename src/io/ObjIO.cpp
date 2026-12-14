@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "io/ObjIO.h"
 
+#include "core/Units.h"
+
 #include "io/TextureExport.h"
 
 #include <algorithm>
@@ -62,11 +64,11 @@ void applyUvs(ObjObject& o, Mesh& m) {
     if (o.hasUvs) m.uvs = std::move(o.uvs);
 }
 
-// Polygroups from `g` names: only when the object uses two or more (ids 1, 2, ... in order of first use).
+// Face groups from `g` names: only when the object uses two or more (ids 1, 2, ... in order of first use).
 void applyGroups(const ObjObject& o, Mesh& m) {
     if (o.groupNames.size() < 2) return;
-    m.polygroups.resize(o.groups.size());
-    for (size_t t = 0; t < o.groups.size(); ++t) m.polygroups[t] = o.groups[t] + 1;
+    m.facegroups.resize(o.groups.size());
+    for (size_t t = 0; t < o.groups.size(); ++t) m.facegroups[t] = o.groups[t] + 1;
 }
 
 bool parseObj(const std::string& path, bool splitObjects, std::vector<MeshObject>& out, std::string& error) {
@@ -282,7 +284,7 @@ bool saveObj(const std::string& path, const Mesh& mesh, std::string& error) {
     return saveObj(path, std::vector<MeshObjectRef>{{"", &mesh}}, error);
 }
 
-bool saveObj(const std::string& path, const std::vector<MeshObjectRef>& objects, std::string& error) {
+bool saveObj(const std::string& path, const std::vector<MeshObjectRef>& objects, std::string& error, double scale) {
     if (objects.empty()) {
         error = "Nothing to export";
         return false;
@@ -358,9 +360,18 @@ bool saveObj(const std::string& path, const std::vector<MeshObjectRef>& objects,
                 if (c == '\n' || c == '\r') c = ' ';
             buf += "o " + name + "\n";
         }
+        if (!o.ai.empty()) { // the AI provenance tag (core/AiProvenance.h): a comment is all OBJ has for it
+            auto oneLine = [](std::string s) {
+                for (char& c : s)
+                    if (c == '\n' || c == '\r') c = ' ';
+                return s;
+            };
+            buf += "# sculptforge_ai provider=" + oneLine(o.ai.provider) + " model=" + oneLine(o.ai.model) + " date=" +
+                   oneLine(o.ai.date) + " app=" + oneLine(o.ai.app) + " role=" + oneLine(o.ai.role) + "\n";
+        }
         const bool colors = mesh.colors.size() == mesh.positions.size() && mesh.hasColors();
         for (size_t i = 0; i < mesh.positions.size(); ++i) {
-            const glm::vec3& v = mesh.positions[i];
+            const glm::vec3 v = toFileUnits(mesh.positions[i], scale); // (core/Units.h: 12.7 mm comes back as 12.7)
             int n;
             if (colors) {
                 const glm::vec3 c = linearToSrgb(mesh.colors[i]);
@@ -381,17 +392,17 @@ bool saveObj(const std::string& path, const std::vector<MeshObjectRef>& objects,
                 buf.append(line, n);
             }
         if (textured) buf += "usemtl " + materials[oi] + "\n";
-        // Polygroups as `g` groups (ZBrush's OBJ convention), when there is more than one.
+        // Face groups as `g` groups (OBJ convention), when there is more than one.
         bool groups = false;
-        for (uint32_t t = 1; t < mesh.triangleCount() && !groups; ++t) groups = mesh.polygroupAt(t) != mesh.polygroupAt(0);
+        for (uint32_t t = 1; t < mesh.triangleCount() && !groups; ++t) groups = mesh.facegroupAt(t) != mesh.facegroupAt(0);
         uint32_t written = 0; // group of the last face written
         for (uint32_t t = 0; t < mesh.triangleCount(); ++t) {
             glm::uvec4 f;
             glm::vec2 fuv[4];
             const int corners = exportFaceUv(mesh, t, f, fuv); // quads as quads, the second half of one as nothing
             if (corners == 0) continue;
-            if (groups && (t == 0 || mesh.polygroupAt(t) != written)) {
-                written = mesh.polygroupAt(t);
+            if (groups && (t == 0 || mesh.facegroupAt(t) != written)) {
+                written = mesh.facegroupAt(t);
                 const int n = std::snprintf(line, sizeof line, "g group%u\n", written);
                 buf.append(line, n);
             }

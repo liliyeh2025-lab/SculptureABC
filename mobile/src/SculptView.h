@@ -1,8 +1,8 @@
 // SculptureABC - SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The 3D view: a model made and sculpted by upstream's core (sf::Document: Mesh, BVH, Sculptor, undo), drawn by
-// upstream's renderer (sf::Renderer: clusters, culling, MatCap with cavity shading) through the GLES 3.0 / WebGL2
-// stand-ins of render/GLCompat.h. The tools of Brushes.h (upstream's brushes and the Mask brush), each with its own
+// upstream's renderer (sf::Renderer: clusters, culling, MatCap with cavity shading) through its own GLES 3.0 / WebGL2
+// tier (loaded by render/GLCompat.h). The tools of Brushes.h (upstream's brushes and the Mask brush), each with its own
 // settings; the caller (main.cpp) decides which pointer sculpts and which turns the view.
 #pragma once
 
@@ -49,22 +49,22 @@ public:
     bool subdivide(std::string& error);
 
     // --- Files (upstream's readers and writers; paths are UTF-8) ---
-    // Replaces the scene with a file: a project (.sfproj) restores every SubTool; .glb / .gltf / .obj / .stl open one
-    // SubTool per object in the file, as upstream's `open` command does. On failure the scene is untouched.
+    // Replaces the scene with a file: a project (.sfproj) restores every Part; .glb / .gltf / .obj / .stl open one
+    // Part per object in the file, as upstream's `open` command does. On failure the scene is untouched.
     bool openFile(const std::string& path, std::string& error);
     // Writes the whole scene as a project (.sfproj, upstream's saveProject).
     bool saveProject(const std::string& path, std::string& error) const;
-    // Exports the visible SubTools by the path's extension: .glb, .obj, .stl (millimetres, Z up, for printing) or
+    // Exports the visible Parts by the path's extension: .glb, .obj, .stl (millimetres, Z up, for printing) or
     // .sfproj.
     bool exportFile(const std::string& path, std::string& error) const;
-    // A file name for exports: the active SubTool's name (letters, digits, - and _, and any non-ASCII text), or "Sculpture".
+    // A file name for exports: the active Part's name (letters, digits, - and _, and any non-ASCII text), or "Sculpture".
     std::string fileStem() const;
     // Counts every change to the model (strokes, undo, redo, a new or opened model): autosave compares it.
     uint64_t revision() const { return revision_; }
     // True when replacing the model would lose work (it was sculpted, or came from a file or the autosave): the
     // shell asks first.
     bool replacingLosesWork() const { return editsSinceLoad_ > 0 || openedFile_; }
-    int subtoolCount() const { return doc_.subtoolCount(); }
+    int partCount() const { return doc_.partCount(); }
 
     // Strokes, in window units (x, y from the top left of a w x h window). beginStroke returns false when the
     // point misses the model (the caller then turns the view instead).
@@ -98,17 +98,17 @@ public:
     enum class GroupOp { ShowAll, InvertVisibility, ByNormals, ByParts, FromMask, MergeVisible, Clear };
     bool groupOp(GroupOp op);
     bool hasHidden() const { return doc_.mesh.hasHidden(); }
-    bool hasGroups() const { return doc_.mesh.hasPolygroups(); }
+    bool hasGroups() const { return doc_.mesh.hasFaceGroups(); }
 
-    // --- Parts (upstream's SubTools, core/SubTools.h): separate meshes, one sculpted at a time ---
+    // --- Parts (upstream's Parts, core/Parts.h): separate meshes, one sculpted at a time ---
     struct PartInfo {
         std::string name;
         size_t triangles = 0;
         bool visible = true, active = false;
     };
     std::vector<PartInfo> parts() const;
-    int activePart() const { return doc_.activeSubtool; }
-    // Runs one of upstream's commands (subtool_append, subtool_merge_down...) on the scene. False, with `message`
+    int activePart() const { return doc_.activePart; }
+    // Runs one of upstream's commands (part_append, part_merge_down...) on the scene. False, with `message`
     // set to upstream's (English) reason, when it didn't.
     bool runCommand(const std::string& name, const sf::Args& args = {}, std::string* message = nullptr);
 
@@ -124,7 +124,7 @@ public:
     void setLayerWeight(int layer, float weight);
     void renameLayer(int layer, const std::string& name); // (not undoable, as upstream's Part rename)
 
-    // --- Painting (upstream's vertex paint, core/Polypaint.h, and paint layers, core/PaintLayer.h) ---
+    // --- Painting (upstream's vertex paint, core/VertexPaint.h, and paint layers, core/PaintLayer.h) ---
     glm::vec3 paintColor() const; // display (sRGB) 0..1
     void setPaintColor(const glm::vec3& srgb);
     // The eyedropper: the next press on the model takes the colour there (and turns this off).
@@ -143,7 +143,7 @@ public:
     bool paintCommand(const std::string& name, const sf::Args& args = {}, std::string* message = nullptr);
 
     // --- Look (materials) ---
-    unsigned matcapTexture(int index) const { return renderer_.matcapTexture(index); } // a GL texture for previews
+    unsigned litsphereTexture(int index) const { return renderer_.litsphereTexture(index); } // a GL texture for previews
 
     // --- Cut (the Cut tools, upstream's `cut`) ---
     enum class CutMode { Away, In, Add };
@@ -263,7 +263,7 @@ private:
 
     sf::Document doc_;
     sf::Renderer renderer_;
-    GroupOverlay groupOverlay_; // face group colours (settings.showPolygroups), see GroupOverlay.h
+    GroupOverlay groupOverlay_; // face group colours (settings.showFaceGroups), see GroupOverlay.h
     sf::Camera camera_;
     bool ready_ = false;
     sf::AABB bounds_;

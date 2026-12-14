@@ -323,7 +323,7 @@ void Autosaver::saveNow(SculptView& view, double nowMs) {
 }
 
 void Autosaver::save(SculptView& view, double nowMs) {
-    if (view.subtoolCount() == 0 || view.triangleCount() == 0) return; // (never write an empty scene over the work)
+    if (view.partCount() == 0 || view.triangleCount() == 0) return; // (never write an empty scene over the work)
     if (!autosaveAvailable()) {
         saved_ = view.revision(); // (nowhere to keep it: don't try again every frame)
         return;

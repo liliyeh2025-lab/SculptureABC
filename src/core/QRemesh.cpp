@@ -8,9 +8,12 @@
 // THIRD_PARTY_NOTICES.md.
 #include "core/QRemesh.h"
 
+#include "core/FaceGroups.h"
+#include "core/MeshBoolean.h"
 #include "core/Parallel.h"
 #include "core/QRemeshInternal.h"
 #include "core/SurfaceQuery.h"
+#include "core/Voxel.h"
 
 #include <algorithm>
 #include <chrono>
@@ -135,6 +138,22 @@ inline vec3 positionRound(const vec3& o, const vec3& q, const vec3& n, const vec
 // --- Working surface ------------------------------------------------------------------------------------
 
 using qr::WorkMesh;
+
+// True when a quad's edge is far longer than the piece's usual one: a layout that tore across a seam or a pole.
+bool hasTornQuads(const qr::QuadMesh& m) {
+    if (m.quads.size() < 64) return false;
+    std::vector<float> len;
+    len.reserve(m.quads.size() * 2);
+    float longest = 0.0f;
+    for (const glm::uvec4& q : m.quads)
+        for (int k = 0; k < 4; ++k) {
+            const float l = glm::length(m.P[q[k]] - m.P[q[(k + 1) % 4]]);
+            len.push_back(l);
+            longest = std::max(longest, l);
+        }
+    std::nth_element(len.begin(), len.begin() + std::ptrdiff_t(len.size() / 2), len.end());
+    return longest > 30.0f * len[len.size() / 2];
+}
 
 // Keeps the side of the plane (axis coordinate >= 0), splitting the triangles that cross it.
 WorkMesh cutAtPlane(const WorkMesh& in, int axis, float eps) {
@@ -276,7 +295,7 @@ struct Level {
     std::vector<uint8_t> ctype;
     std::vector<vec3> cdir, cpos;
     std::vector<uint8_t> boundary;  // on an open edge of the mesh
-    std::vector<vec3> color;        // polypaint (usePolypaint only)
+    std::vector<vec3> color;        // vertex paint (useVertex paint only)
     // QRemesh Guides: how strongly (0..1) the orientation turns to the nearest curve's direction gdir (empty
     // without guides).
     std::vector<float> gw;
@@ -329,7 +348,7 @@ void computeMeanEdge(Level& l) {
 }
 
 // Level 0 from the working mesh: vertex graph, area-weighted normals, constraints on open edges and (with
-// keepGroups) polygroup borders.
+// keepGroups) face group borders.
 Level buildFinest(const WorkMesh& m, bool keepGroups, float sharpCos, std::vector<std::pair<vec3, vec3>>& boundarySegs,
                   std::vector<uint8_t>& boundarySegIsCut, std::vector<std::pair<vec3, vec3>>& borderSegs, int symAxis) {
     Level l;
@@ -424,7 +443,7 @@ Level buildFinest(const WorkMesh& m, bool keepGroups, float sharpCos, std::vecto
         }
     }
 
-    // Feature edges: open edges and polygroup borders.
+    // Feature edges: open edges and face group borders.
     l.ctype.assign(nv, kFree);
     l.cdir.assign(nv, vec3(0.0f));
     l.cpos = l.V;
@@ -433,7 +452,7 @@ Level buildFinest(const WorkMesh& m, bool keepGroups, float sharpCos, std::vecto
     for (const EdgeInfo& e : edges) {
         const bool open = e.count == 1;
         bool border = keepGroups && e.count == 2 && m.group[e.t0] != m.group[e.t1];
-        if (!border && sharpCos < 1.0f && e.count == 2) { // a hard edge (Detect Edges)
+        if (!border && sharpCos < 1.0f && e.count == 2) { // a hard edge (Keep Hard Edges)
             const glm::uvec3 a = m.T[e.t0], b = m.T[e.t1];
             const vec3 na = safeNormalize(glm::cross(m.P[a.y] - m.P[a.x], m.P[a.z] - m.P[a.x]));
             const vec3 nb = safeNormalize(glm::cross(m.P[b.y] - m.P[b.x], m.P[b.z] - m.P[b.x]));
@@ -1270,14 +1289,14 @@ void removeDoublets(QuadMesh& q) {
 struct Snapper {
     const TriangleBVH* surface = nullptr;
     const SegmentBVH* boundary = nullptr; // open edges of the source (incl. the symmetry cut)
-    const SegmentBVH* borders = nullptr;  // polygroup borders (Keep Groups) and hard edges
+    const SegmentBVH* borders = nullptr;  // face group borders (Follow Face Groups) and hard edges
     const SegmentBVH* corners = nullptr;  // where several of those meet (as zero-length segments)
     float reach = 1.0f;
     const SegmentBVH* guides = nullptr;   // QRemesh Guides: only the loops' own vertices snap to them
 };
 
 // Tangential relaxation on the source surface; vertices on open edges stay on the source's open edges, those
-// on polygroup borders on the borders.
+// on face group borders on the borders.
 void relax(QuadMesh& q, const Snapper& snap, int iterations, float edge, const QRemeshProgress& progress, float p0,
            float p1, bool& cancelled) {
     const size_t nv = q.P.size();
@@ -1291,7 +1310,7 @@ void relax(QuadMesh& q, const Snapper& snap, int iterations, float edge, const Q
         const uint32_t a = uint32_t(key >> 32), b = uint32_t(key & 0xffffffffu);
         nb[a].push_back(b);
         nb[b].push_back(a);
-        if (uses == 1) open[a] = open[b] = 2; // 2 = open-edge vertex, 1 = polygroup border vertex
+        if (uses == 1) open[a] = open[b] = 2; // 2 = open-edge vertex, 1 = face group border vertex
     }
     std::vector<std::vector<uint32_t>> openNb(nv);
     for (auto [key, uses] : edgeUse) {
@@ -1326,7 +1345,7 @@ void relax(QuadMesh& q, const Snapper& snap, int iterations, float edge, const Q
     parallelFor(nv, [&](size_t b, size_t e) {
         for (size_t v = b; v < e; ++v) q.P[v] = project(uint32_t(v), q.P[v], normal[v]);
     });
-    // Polygroup-border vertices: within a fifth of an edge of a border.
+    // Face group-border vertices: within a fifth of an edge of a border.
     // Vertices on a guide's loop are the ones extracted on it (features): a vertex merely near a guide stays free.
     if (snap.borders || snap.guides)
         for (uint32_t v = 0; v < nv; ++v) {
@@ -1539,7 +1558,7 @@ bool remeshPiece(WorkMesh work, int axis, double wantQuads, const QRemeshOptions
     // Surface the quads snap to (before any subdivision for density: same surface).
     mark("prepare");
     TriangleBVH surface;
-    surface.build(work.P, work.T);
+    if (!surface.build(work.P, work.T, [&] { return report(0.03f); })) return false;
     mark("surface bvh");
     if (!report(0.05f)) return false;
 
@@ -1552,7 +1571,7 @@ bool remeshPiece(WorkMesh work, int axis, double wantQuads, const QRemeshOptions
     mark("refine");
     levels.push_back(buildFinest(work, opt.keepGroups, sharpCos, boundarySegs, boundaryIsCut, borderSegs, axis));
     if (!guides.empty()) {
-        // The flow follows a curve over 0.5 (Curves Strength 0) to 6 quads (1) to each side; a quad is half the
+        // The flow follows a curve over 0.5 (Guide Strength 0) to 6 quads (1) to each side; a quad is half the
         // lattice spacing (each extracted face splits into four).
         const float strength = std::clamp(opt.guideStrength, 0.0f, 1.0f);
         applyGuides(levels[0], guides, spacing * (0.25f + 2.75f * strength), axis, guideSegs, closedGuides);
@@ -1604,7 +1623,7 @@ bool remeshPiece(WorkMesh work, int axis, double wantQuads, const QRemeshOptions
         if (!report(0.20f + 0.20f * float(levels.size() - li) / float(levels.size() - base))) return false;
     }
 
-    // Scale field on the base level: curvature (Adaptive Size) and polypaint density, then normalised to the
+    // Scale field on the base level: curvature (Size Variation) and vertex paint density, then normalised to the
     // wanted number of faces and passed up the hierarchy.
     Level& L = levels[base];
     std::vector<float> rel(L.size(), 1.0f); // relative edge length
@@ -1772,22 +1791,274 @@ bool remeshPiece(WorkMesh work, int axis, double wantQuads, const QRemeshOptions
 
 }
 
+// Folds where fused pieces leave a corner narrower than a quad: two triangles sharing an edge (a quad's own diagonal too, so a
+// quad bent over on itself counts) face more than 120 degrees apart while `surface` (the fused surface) under them doesn't,
+// so a thin blade's edge is left alone; and triangles of next to no area. The vertices around each move to the middle of
+// their neighbours until none is left, the region growing by up to two rings (the corner is smaller than a quad, so the
+// shape moves less than one). Returns the folds left.
+size_t unfoldCorners(Mesh& m, const TriangleBVH& surface, float reach) {
+    const size_t nt = m.triangles.size(), nv = m.positions.size();
+    std::vector<std::vector<uint32_t>> nbr(nv);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> faces;
+    for (uint32_t t = 0; t < nt; ++t)
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = m.triangles[t][k], b = m.triangles[t][(k + 1) % 3];
+            faces[edgeKey(a, b)].push_back(t);
+            nbr[a].push_back(b);
+        }
+    std::vector<float> area(nt);
+    for (uint32_t t = 0; t < nt; ++t) {
+        const glm::uvec3 a = m.triangles[t];
+        area[t] = glm::length(glm::cross(m.positions[a.y] - m.positions[a.x], m.positions[a.z] - m.positions[a.x]));
+    }
+    if (nt == 0) return 0;
+    std::nth_element(area.begin(), area.begin() + nt / 2, area.end());
+    const float tiny = 1e-2f * area[nt / 2];
+    std::vector<vec3> under(nt, vec3(0.0f)); // the fused surface's normal under each triangle (once: it doesn't move)
+    std::vector<uint8_t> looked(nt, 0);
+    auto surfaceNormal = [&](uint32_t t) {
+        if (!looked[t]) {
+            looked[t] = 1;
+            const glm::uvec3 a = m.triangles[t];
+            SurfaceHit hit;
+            if (surface.closestPoint((m.positions[a.x] + m.positions[a.y] + m.positions[a.z]) / 3.0f, reach, hit))
+                under[t] = surface.faceNormal(hit.prim);
+        }
+        return under[t];
+    };
+    auto folds = [&](std::vector<uint8_t>& at) {
+        std::vector<vec3> n(nt);
+        size_t count = 0;
+        for (uint32_t t = 0; t < nt; ++t) {
+            const glm::uvec3 a = m.triangles[t];
+            n[t] = glm::cross(m.positions[a.y] - m.positions[a.x], m.positions[a.z] - m.positions[a.x]);
+            if (glm::length(n[t]) <= tiny) {
+                ++count;
+                at[a.x] = at[a.y] = at[a.z] = 1;
+            }
+        }
+        for (const auto& [key, f] : faces) {
+            if (f.size() != 2) continue;
+            const float la = glm::length(n[f[0]]), lb = glm::length(n[f[1]]);
+            if (la <= tiny || lb <= tiny || glm::dot(n[f[0]], n[f[1]]) >= -0.5f * la * lb) continue;
+            if (glm::dot(surfaceNormal(f[0]), surfaceNormal(f[1])) < -0.5f) continue; // as sharp as the surface: a blade
+            ++count;
+            at[uint32_t(key >> 32)] = at[uint32_t(key & 0xffffffffu)] = 1;
+        }
+        return count;
+    };
+    // Vertices on a hard edge of the fused surface (the triangles round them sit over faces more than 60 degrees apart)
+    // stay put while the others untangle the fold, so the edge stays straight; they move too if that isn't enough.
+    std::vector<std::vector<uint32_t>> around(nv);
+    for (uint32_t t = 0; t < nt; ++t)
+        for (int k = 0; k < 3; ++k) around[m.triangles[t][k]].push_back(t);
+    std::vector<uint8_t> moving(nv, 0), pinned(nv, 0);
+    size_t left = folds(moving);
+    for (uint32_t v = 0; v < nv && left > 0; ++v) {
+        for (size_t i = 0; i < around[v].size() && !pinned[v]; ++i)
+            for (size_t j = i + 1; j < around[v].size(); ++j)
+                if (glm::dot(surfaceNormal(around[v][i]), surfaceNormal(around[v][j])) < 0.5f) {
+                    pinned[v] = 1;
+                    break;
+                }
+    }
+    for (int round = 0; left > 0 && round < 30; ++round) {
+        if (round == 20) std::fill(pinned.begin(), pinned.end(), uint8_t(0));
+        std::vector<uint8_t> grown = moving; // the region grows a ring every few rounds that don't settle it
+        if (round % 3 == 2 && round < 9)
+            for (uint32_t v = 0; v < nv; ++v)
+                if (moving[v]) for (uint32_t w : nbr[v]) grown[w] = 1;
+        moving = grown;
+        for (int it = 0; it < 4; ++it) {
+            std::vector<vec3> next = m.positions;
+            for (uint32_t v = 0; v < nv; ++v) {
+                if (!moving[v] || pinned[v] || nbr[v].empty()) continue;
+                vec3 c(0.0f);
+                for (uint32_t w : nbr[v]) c += m.positions[w];
+                next[v] = c / float(nbr[v].size());
+            }
+            m.positions = std::move(next);
+        }
+        std::vector<uint8_t> more(nv, 0);
+        left = folds(more);
+        for (uint32_t v = 0; v < nv; ++v) moving[v] |= more[v];
+    }
+    return left;
+}
+
+// Fuse Overlapping Pieces: the pieces of `source` that cross or sit inside one another become one closed surface (their
+// exact boolean union; the voxel union for a piece that isn't closed), the others are left as they are. Two pieces
+// overlap when an edge of one crosses a triangle of the other, or one lies inside the other. `fused`: how many pieces
+// went into a fused surface (0: nothing overlapped, `out` untouched).
+bool fuseOverlappingPieces(const Mesh& source, int targetQuads, bool keepGroups, Mesh& out, size_t& fused,
+                           std::string& error, const std::function<bool(float)>& progress) {
+    fused = 0;
+    const size_t nt = source.triangles.size();
+    UnionFind byVertex(source.positions.size());
+    for (const glm::uvec3& t : source.triangles) {
+        byVertex.parent[byVertex.find(t.y)] = byVertex.find(t.x);
+        byVertex.parent[byVertex.find(t.z)] = byVertex.find(t.x);
+    }
+    std::vector<uint32_t> pieceOf(nt), id(source.positions.size(), kNone);
+    size_t count = 0;
+    for (size_t t = 0; t < nt; ++t) {
+        const uint32_t r = byVertex.find(source.triangles[t].x);
+        if (id[r] == kNone) id[r] = uint32_t(count++);
+        pieceOf[t] = id[r];
+    }
+    if (count < 2) return true;
+    std::vector<std::vector<uint32_t>> tris(count);
+    std::vector<AABB> box(count);
+    double area = 0.0;
+    for (size_t t = 0; t < nt; ++t) {
+        const glm::uvec3 tri = source.triangles[t];
+        tris[pieceOf[t]].push_back(uint32_t(t));
+        for (int k = 0; k < 3; ++k) box[pieceOf[t]].expand(source.positions[tri[k]]);
+        area += 0.5 * glm::length(glm::cross(source.positions[tri.y] - source.positions[tri.x],
+                                             source.positions[tri.z] - source.positions[tri.x]));
+    }
+    std::vector<TriangleBVH> bvh(count); // built when a piece's box first meets another's
+    auto tree = [&](size_t p) -> const TriangleBVH& {
+        if (bvh[p].empty()) {
+            std::vector<glm::uvec3> T;
+            T.reserve(tris[p].size());
+            for (uint32_t t : tris[p]) T.push_back(source.triangles[t]);
+            bvh[p].build(source.positions, std::move(T));
+        }
+        return bvh[p];
+    };
+    // An edge of piece a through a triangle of piece b; or a's first vertex inside b (the nearest wall along a ray
+    // faces away from it, so a closed b is round it).
+    auto crosses = [&](size_t a, size_t b) {
+        const TriangleBVH& tb = tree(b);
+        for (uint32_t t : tris[a]) {
+            const glm::uvec3 tri = source.triangles[t];
+            for (int k = 0; k < 3; ++k) {
+                const vec3 p = source.positions[tri[k]], q = source.positions[tri[(k + 1) % 3]];
+                if (p == q) continue;
+                SurfaceHit hit;
+                if (tb.raycast(p, q - p, 1.0f, hit)) return true;
+            }
+        }
+        const vec3 p = source.positions[source.triangles[tris[a].front()].x];
+        const vec3 dir = glm::normalize(vec3(0.5773f, 0.5774f, 0.5775f));
+        SurfaceHit hit;
+        const float reach = 2.0f * glm::length(box[b].extent()) + glm::length(p - box[b].center());
+        return tb.raycast(p, dir, reach, hit) && glm::dot(tb.faceNormal(hit.prim), dir) > 0.0f;
+    };
+    std::vector<uint32_t> order(count);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return box[a].min.x < box[b].min.x; });
+    UnionFind cluster(count);
+    std::vector<uint8_t> overlaps(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        if (progress && !progress(0.5f * float(i) / float(count))) return false;
+        const AABB& A = box[order[i]];
+        for (size_t j = i + 1; j < count && box[order[j]].min.x <= A.max.x; ++j) {
+            const AABB& B = box[order[j]];
+            if (B.min.y > A.max.y || B.max.y < A.min.y || B.min.z > A.max.z || B.max.z < A.min.z) continue;
+            const uint32_t a = order[i], b = order[j];
+            if (cluster.find(a) == cluster.find(b) || !(crosses(a, b) || crosses(b, a))) continue;
+            cluster.parent[cluster.find(b)] = cluster.find(a);
+            overlaps[a] = overlaps[b] = 1;
+        }
+    }
+    std::vector<uint8_t> inFused(nt, 0);
+    for (size_t t = 0; t < nt; ++t) inFused[t] = overlaps[pieceOf[t]];
+    for (size_t p = 0; p < count; ++p) fused += overlaps[p];
+    if (fused == 0) return true;
+
+    // Each group of overlapping pieces: the exact boolean union, one piece after another, so the seams where they meet
+    // stay crisp edges (Keep Hard Edges puts a loop on them) and every other triangle is the piece's own. A piece that
+    // isn't closed or intersects itself goes the voxel way instead (booleanMeshes), its voxels a quarter of a quad edge.
+    const float edge = float(std::sqrt(area / double(std::max(targetQuads, 1))));
+    std::vector<std::vector<uint32_t>> members(count);
+    for (uint32_t p = 0; p < count; ++p)
+        if (overlaps[p]) members[cluster.find(p)].push_back(p);
+    auto pieceMesh = [&](uint32_t p) {
+        std::vector<uint8_t> keep(nt, 0);
+        for (uint32_t t : tris[p]) keep[t] = 1;
+        return extractTriangles(source, keep);
+    };
+    Mesh shell;
+    size_t step = 0;
+    for (const std::vector<uint32_t>& group : members) {
+        if (group.empty()) continue;
+        Mesh acc = pieceMesh(group[0]);
+        for (size_t k = 1; k < group.size(); ++k) {
+            if (progress && !progress(0.5f + 0.5f * float(++step) / float(fused))) return false;
+            const Mesh next = pieceMesh(group[k]);
+            AABB both = acc.bounds();
+            both.expand(next.bounds());
+            const vec3 ext = both.extent();
+            BooleanOptions bo;
+            bo.voxelResolution = std::clamp(int(std::ceil(4.0f * std::max({ext.x, ext.y, ext.z}) / std::max(edge, 1e-30f))), 64, 512);
+            Mesh joined;
+            std::string err;
+            if (!booleanMeshes(acc, next, BooleanOp::Union, joined, err, bo)) {
+                error = "Quad Remesh (Fuse Overlapping Pieces): " + err;
+                return false;
+            }
+            acc = std::move(joined);
+        }
+        const uint32_t base = uint32_t(shell.positions.size());
+        shell.positions.insert(shell.positions.end(), acc.positions.begin(), acc.positions.end());
+        for (const glm::uvec3& t : acc.triangles) shell.triangles.push_back(t + glm::uvec3(base));
+        if (keepGroups)
+            for (uint32_t t = 0; t < acc.triangles.size(); ++t) shell.facegroups.push_back(acc.facegroupAt(t));
+    }
+    if (!keepGroups) shell.facegroups.clear();
+    // Mask and paint from the pieces as they were (the union keeps neither everywhere).
+    const Mesh together = extractTriangles(source, inFused);
+    if (together.hasMask() || together.hasColors()) transferRemeshPaint(together, shell);
+    for (uint8_t& k : inFused) k = !k;
+    const Mesh rest = extractTriangles(source, inFused); // the pieces that overlap nothing, as they are
+    // A plain mesh of the two (positions, mask, paint and, for Follow Face Groups, the groups): all qremesh reads.
+    const bool mask = rest.hasMask() || shell.hasMask(), colors = rest.hasColors() || shell.hasColors(),
+               groups = keepGroups && (rest.hasFaceGroups() || shell.hasFaceGroups());
+    out = Mesh();
+    for (const Mesh* m : {&rest, static_cast<const Mesh*>(&shell)}) {
+        const uint32_t base = uint32_t(out.positions.size());
+        out.positions.insert(out.positions.end(), m->positions.begin(), m->positions.end());
+        for (const glm::uvec3& t : m->triangles) out.triangles.push_back(t + glm::uvec3(base));
+        for (uint32_t v = 0; v < m->positions.size(); ++v) {
+            if (mask) out.mask.push_back(m->maskAt(v));
+            if (colors) out.colors.push_back(m->colorAt(v));
+        }
+        for (uint32_t t = 0; t < m->triangles.size(); ++t)
+            if (groups) out.facegroups.push_back(m->facegroupAt(t));
+    }
+    out.rebuildTopology();
+    out.recomputeAllNormals();
+    return true;
+}
+
 } // namespace
 
-bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::string& error,
-             const QRemeshProgress& progress, QRemeshStats* stats) {
+static bool qremeshOnce(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::string& error,
+                        const QRemeshProgress& progress, QRemeshStats* stats) {
     const auto start = std::chrono::steady_clock::now();
     static const bool timing = std::getenv("SF_QREMESH_TIMING") != nullptr; // stage times on stderr
+    float lastReported = -1.0f; // (the Cancel checks inside long phases report the same fraction again)
+    auto lastAsked = start;     // timing: a gap between Cancel checks over half a second is printed (gh#226)
     auto report = [&](float f) {
-        if (timing)
-            std::fprintf(stderr, "qremesh %.2f: %.3f s\n", f,
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        if (timing) {
+            const auto now = std::chrono::steady_clock::now();
+            const double gap = std::chrono::duration<double>(now - lastAsked).count();
+            if (gap > 0.5)
+                std::fprintf(stderr, "qremesh CANCEL GAP %.2f s before %.2f (from %.2f)\n", gap, f, lastReported);
+            lastAsked = now;
+            if (f != lastReported)
+                std::fprintf(stderr, "qremesh %.2f: %.3f s\n", f, std::chrono::duration<double>(now - start).count());
+        }
+        lastReported = f;
         if (progress && !progress(std::clamp(f, 0.0f, 1.0f))) {
             error = "Quad Remesh cancelled";
             return false;
         }
         return true;
     };
+    auto asked = [&] { return report(std::max(lastReported, 0.0f)); }; // Cancel between steps, the bar where it is
     auto mark = [&](const char* what) {
         if (timing)
             std::fprintf(stderr, "  %-28s %.3f s\n", what,
@@ -1797,7 +2068,33 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
         error = "Quad Remesh: the Part is empty";
         return false;
     }
-    const int target = std::clamp(opt.targetQuads, 16, 2'000'000);
+    const int target = std::clamp(opt.targetQuads, kQRemeshMinTarget, 2'000'000);
+    if (opt.fuseOverlapping) {
+        // Fuse Overlapping Pieces: the overlapping pieces become one closed surface (the first fifth of the bar), and
+        // that is what gets the quads; mask, paint and groups come through the fused surface.
+        Mesh fused;
+        size_t count = 0;
+        if (!fuseOverlappingPieces(source, target, opt.keepGroups && source.hasFaceGroups(), fused, count, error,
+                                   [&](float f) { return report(0.2f * f); }))
+            return false;
+        if (count > 0) {
+            QRemeshOptions rest = opt;
+            rest.fuseOverlapping = false;
+            QRemeshStats fusedStats;
+            const bool ok = qremesh(fused, rest, out, error, [&](float f) { return !progress || progress(0.2f + 0.8f * f); },
+                                    &fusedStats);
+            if (ok) {
+                TriangleBVH surface;
+                surface.build(fused.positions, fused.triangles);
+                unfoldCorners(out, surface, glm::length(fused.bounds().extent()));
+                out.recomputeAllNormals();
+            }
+            fusedStats.fusedPieces = count;
+            fusedStats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (ok && stats) *stats = fusedStats;
+            return ok;
+        }
+    }
     const int askedAxis = opt.symmetryAxis >= 0 && opt.symmetryAxis <= 2 ? opt.symmetryAxis : -1;
     QRemeshStats st;
 
@@ -1805,8 +2102,8 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     work.P = source.positions;
     work.T = source.triangles;
     work.group.resize(work.T.size());
-    for (uint32_t t = 0; t < work.T.size(); ++t) work.group[t] = source.polygroupAt(t);
-    if (opt.usePolypaint && source.hasColors()) work.color = source.colors;
+    for (uint32_t t = 0; t < work.T.size(); ++t) work.group[t] = source.facegroupAt(t);
+    if (opt.useVertexPaint && source.hasColors()) work.color = source.colors;
     const AABB box = source.bounds();
     const float diag = glm::length(box.extent());
     if (!(diag > 0.0f)) {
@@ -1817,7 +2114,8 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     // The whole sculpt as a query surface: the symmetry test, attributes, and the snap of mirrored vertices.
     TriangleBVH full;
     auto buildFull = [&] {
-        if (full.empty()) full.build(source.positions, source.triangles);
+        if (full.empty() && !full.build(source.positions, source.triangles, [&] { return asked(); })) return false;
+        return asked();
     };
 
     // Symmetry: find the mirror plane (the world's, or the model's own when it sits off the origin) and check
@@ -1826,7 +2124,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     int axis = -1;
     float center = 0.0f;
     if (askedAxis >= 0) {
-        buildFull();
+        if (!buildFull()) return false;
         double totalArea = 0.0;
         for (const glm::uvec3& t : work.T)
             totalArea += 0.5 * glm::length(glm::cross(work.P[t.y] - work.P[t.x], work.P[t.z] - work.P[t.x]));
@@ -1847,6 +2145,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
         best.mean = std::numeric_limits<float>::max();
         for (float c : candidates) {
             const MirrorFit f = mirrorFit(full, work, askedAxis, c, 0.25f * diag);
+            if (!asked()) return false;
             if (timing)
                 std::fprintf(stderr, "  symmetry plane %.4f: mean %.4f, 98%% %.4f (edge %.4f)\n", c, f.mean, f.high, edge);
             if (f.mean < best.mean) best = f, center = c;
@@ -1861,6 +2160,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     if (axis >= 0) {
         for (vec3& p : work.P) p[axis] -= center;
         work = cutAtPlane(work, axis, 1e-6f * diag);
+        if (!asked()) return false;
         if (work.T.empty()) {
             error = "Quad Remesh: nothing on the positive side of the symmetry plane";
             return false;
@@ -1869,9 +2169,9 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
 
     // QRemesh Guides in the working frame: snapped onto the sculpt as it is now (it may have changed since they
     // were drawn) and, with symmetry, mirrored, so a curve drawn on either side guides both.
-    // A guide mostly off the surface (the SubTool was moved after it was drawn) is left out.
+    // A guide mostly off the surface (the Part was moved after it was drawn) is left out.
     std::vector<QRemeshGuide> guides;
-    if (!opt.guides.empty()) buildFull();
+    if (!opt.guides.empty() && !buildFull()) return false;
     for (const QRemeshGuide& g : opt.guides) {
         QRemeshGuide s = g;
         size_t on = 0;
@@ -1952,6 +2252,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     {
         size_t count = 0;
         const std::vector<uint32_t> piece = pieceOfTriangles(work, count);
+        if (!asked()) return false;
         st.pieces = count;
         std::vector<double> pieceArea(count, 0.0);
         double area = 0.0;
@@ -1972,7 +2273,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
                 continue;
             }
             small[i] = 1;
-            // Adaptive Size: a small piece is tightly curved, so it gets denser quads than its area alone gives
+            // Size Variation: a small piece is tightly curved, so it gets denser quads than its area alone gives
             // (up to the 1 / 0.45^2 the curvature allows within a piece); sizes as the radius of a sphere of the
             // same area, against the biggest piece's.
             double weight = 1.0;
@@ -2017,7 +2318,19 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
         const float f0 = 0.03f + 0.9f * float(trisDone) / float(std::max<size_t>(totalTris, 1));
         const float f1 = 0.03f + 0.9f * float(trisDone + parts[i].T.size()) / float(std::max<size_t>(totalTris, 1));
         trisDone += parts[i].T.size();
-        const std::function<bool(float)> pieceReport = [&](float f) { return report(f0 + (f1 - f0) * f); };
+        // A pass that starts over (Quad Remesh 2 again at a finer density, the legacy method after it, another field
+        // seed) reports from 0 again: it gets the next half of what is left of the piece's bar, so the bar never goes
+        // back (it jumped from ~90% to the start once per retry: "restarts in a loop", a member, 0.14.5).
+        float passLo = 0.0f, passHi = 1.0f, passLast = 0.0f, shown = 0.0f;
+        const std::function<bool(float)> pieceReport = [&](float f) {
+            if (f + 0.2f < passLast) {
+                passLo = shown, passHi = shown + (1.0f - shown) * 0.5f;
+                if (opt.passes) opt.passes->fetch_add(1);
+            }
+            passLast = f;
+            shown = std::max(shown, passLo + (passHi - passLo) * std::clamp(f, 0.0f, 1.0f));
+            return report(f0 + (f1 - f0) * shown);
+        };
         PieceResult r;
         double want = budget[i];
         bool doneByV2 = false;
@@ -2031,7 +2344,16 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
             }
             st.attempts += fr.attempts;
             st.singularities += fr.singularities;
-            if (ok && !fr.mesh.quads.empty()) {
+            // A layout that tore (0.15.1: the quad sphere with X symmetry left quads 33x the usual edge across the seam, and
+            // seam vertices pulled inside) is handed to the legacy method below instead of being kept.
+            bool torn = false;
+            if (ok && axis >= 0 && !fr.mesh.quads.empty()) { // (symmetric runs only: that is where it tore)
+                torn = hasTornQuads(fr.mesh);
+            }
+            if (torn) {
+                ++st.fallbackPieces;
+                if (timing) std::fprintf(stderr, "  piece %zu: Quad Remesh 2 left stretched quads, trying legacy\n", i);
+            } else if (ok && !fr.mesh.quads.empty()) {
                 r.mesh = std::move(fr.mesh);
                 r.seam = std::move(fr.seam);
                 doneByV2 = true;
@@ -2082,7 +2404,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     }
     parts.clear();
     if (qm.quads.empty() && qm.tris.empty()) {
-        error = "Quad Remesh could not build quads on this surface (try a higher Target or turn Keep Groups off)";
+        error = "Quad Remesh could not build quads on this surface (try a higher Target or turn Follow Face Groups off)";
         return false;
     }
     if (!report(0.94f)) return false;
@@ -2155,7 +2477,7 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     // Attributes from the closest point of the original sculpt.
     const bool needAttr = source.hasMask() || source.hasColors() || opt.keepGroups;
     if (needAttr) {
-        buildFull();
+        if (!buildFull()) return false;
         const float reach = diag;
         if (source.hasMask() || source.hasColors()) {
             if (source.hasMask()) m.ensureMask();
@@ -2173,23 +2495,23 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
                 }
             });
         }
-        if (opt.keepGroups && source.hasPolygroups()) {
-            m.ensurePolygroups();
+        if (opt.keepGroups && source.hasFaceGroups()) {
+            m.ensureFaceGroups();
             const size_t nq = qm.quads.size();
             parallelFor(nq, [&](size_t b, size_t e) {
                 for (size_t q = b; q < e; ++q) {
                     const glm::uvec3 t0 = m.triangles[2 * q], t1 = m.triangles[2 * q + 1];
                     const vec3 c = 0.25f * (m.positions[t0.x] + m.positions[t0.y] + m.positions[t0.z] + m.positions[t1.z]);
                     SurfaceHit hit;
-                    const uint32_t g = full.closestPoint(c, reach, hit) ? source.polygroupAt(hit.prim) : 0u;
-                    m.polygroups[2 * q] = m.polygroups[2 * q + 1] = g;
+                    const uint32_t g = full.closestPoint(c, reach, hit) ? source.facegroupAt(hit.prim) : 0u;
+                    m.facegroups[2 * q] = m.facegroups[2 * q + 1] = g;
                 }
             });
             for (size_t t = 2 * nq; t < m.triangles.size(); ++t) {
                 const glm::uvec3 tri = m.triangles[t];
                 SurfaceHit hit;
                 const vec3 c = (m.positions[tri.x] + m.positions[tri.y] + m.positions[tri.z]) / 3.0f;
-                m.polygroups[t] = full.closestPoint(c, reach, hit) ? source.polygroupAt(hit.prim) : 0u;
+                m.facegroups[t] = full.closestPoint(c, reach, hit) ? source.facegroupAt(hit.prim) : 0u;
             }
         }
     }
@@ -2212,8 +2534,9 @@ bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::stri
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (opt.measureQuality) st.quality = quadQuality(m, &source);
     if (stats) *stats = st;
+    if (!report(1.0f)) return false; // (a Cancel at the very end writes nothing either)
     out = std::move(m);
-    return report(1.0f);
+    return true;
 }
 
 TopologyReport topologyReport(const Mesh& mesh) {
@@ -2271,6 +2594,90 @@ TopologyReport topologyReport(const Mesh& mesh) {
         if (walked != c.size()) ++r.nonManifoldVertices;
     }
     return r;
+}
+
+
+namespace {
+
+double areaOfMesh(const Mesh& m) {
+    double a = 0.0;
+    for (const glm::uvec3& t : m.triangles)
+        a += 0.5 * double(glm::length(glm::cross(m.positions[t.y] - m.positions[t.x], m.positions[t.z] - m.positions[t.x])));
+    return a;
+}
+
+// A result at a very low target is kept only when it is a clean shell: closed when the source is, edge-manifold, no zero-area or
+// non-finite face, about the source's surface area (a layout too coarse for the form folds in on itself or covers a fraction of it)
+// no more than three times the quads asked for, and within kQRemeshLowMaxDistance of the sculpt (a head asked for 40 quads folded into
+// a pointed mask 21% off it, another with a crease down the mirror seam 10% off; good ones are 7-9%, a box for a ball 11%). A head blockout fails these below about 70 quads; a sphere or a box never.
+
+bool lowTargetResultIsClean(const Mesh& source, bool sourceClosed, const Mesh& result, int target, const QuadQuality& quality) {
+    const TopologyReport t = topologyReport(result);
+    if (!t.manifold() || (sourceClosed && t.boundaryEdges != 0) || t.triangles != 0) return false;
+    if (t.quads > 3 * size_t(target) + 4) return false;
+    const double area = areaOfMesh(result), srcArea = areaOfMesh(source);
+    if (!(srcArea > 0.0) || !std::isfinite(area) || area < 0.7 * srcArea || area > 1.3 * srcArea) return false;
+    if (!quality.measured || !(quality.hausdorff <= kQRemeshLowMaxDistance)) return false;
+    const double mean = area / double(std::max<size_t>(result.triangles.size(), 1));
+    for (const glm::uvec3& tri : result.triangles) {
+        const double a = 0.5 * double(glm::length(glm::cross(result.positions[tri.y] - result.positions[tri.x],
+                                                             result.positions[tri.z] - result.positions[tri.x])));
+        if (!std::isfinite(a) || a < 1e-4 * mean) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool qremesh(const Mesh& source, const QRemeshOptions& opt, Mesh& out, std::string& error, const QRemeshProgress& progress,
+             QRemeshStats* stats) {
+    const int asked = std::clamp(opt.targetQuads, kQRemeshMinTarget, 2'000'000);
+    if (asked >= kQRemeshCheckedTarget) {
+        const bool ok = qremeshOnce(source, opt, out, error, progress, stats);
+        if (ok && stats) stats->targetAsked = stats->targetUsed = asked;
+        return ok;
+    }
+    // Very low target: solve, check the shell, and when the layout does not hold at that count (the integer grid has too few cells
+    // for the form) try again about 8% higher, up to kQRemeshRaiseCap, so the result is clean. The layout is not monotonic in the
+    // target and differs a little between machines (the macOS CI run), so small steps find a clean one on all of them.
+    const auto start = std::chrono::steady_clock::now();
+    const bool sourceClosed = topologyReport(source).boundaryEdges == 0;
+    QRemeshOptions o = opt;
+    o.measureQuality = true; // (the distance to the sculpt decides)
+    float reported = 0.0f; // the bar only moves forward across the tries
+    const QRemeshProgress forward = progress ? QRemeshProgress([&](float f) {
+        reported = std::max(reported, f);
+        return progress(reported);
+    }) : QRemeshProgress();
+    for (int target = asked;;) {
+        o.targetQuads = target;
+        Mesh result;
+        QRemeshStats st;
+        std::string err;
+        const bool ok = qremeshOnce(source, o, result, err, forward, &st);
+        if (!ok && err == "Quad Remesh cancelled") {
+            error = err;
+            return false;
+        }
+        const bool last = target >= kQRemeshRaiseCap;
+        const bool clean = ok && lowTargetResultIsClean(source, sourceClosed, result, target, st.quality);
+        if (clean || last) {
+            if (!ok) {
+                error = err;
+                return false;
+            }
+            out = std::move(result);
+            if (stats) {
+                *stats = st;
+                stats->targetAsked = asked;
+                stats->targetUsed = target;
+                stats->targetNotClean = !clean;
+                stats->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            }
+            return true;
+        }
+        target = std::min(kQRemeshRaiseCap, target + std::max(1, target / 12)); // integer steps: the same tries on every machine
+    }
 }
 
 } // namespace sf

@@ -2,37 +2,45 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Send the selected meshes to SculptForge, sculpt them there, send them back: the objects update in
-# place (transform, materials and modifiers kept), the way GoZ / GoB work with ZBrush. Ideas and the
-# .GoZ conventions come from GoB (github.com/JoseConseco/GoB, GPL) by Daniel Grauer, JoseConseco and
-# contributors. The exchange itself (folder, manifest, .GoZ reading and writing) is in exchange.py.
+# place (transform, materials and modifiers kept), the way Bridge files work between sculpting apps. Ideas and the
+# Bridge conventions come from GoB (github.com/JoseConseco/GoB, GPL) by Daniel Grauer, JoseConseco and
+# contributors. The exchange itself (folder, manifest, Bridge reading and writing) is in exchange.py.
 #
 # What travels: positions (object space, with each object's matrix_world in the manifest), triangles
 # and quads (n-gons as triangle fans), the active UV map, the active colour attribute (vertex paint),
 # the sculpt mask (.sculpt_mask) and face sets (.sculpt_face_set, SculptForge's face groups).
 #
-# The preference "ZBrush-style keys in Sculpt Mode" adds ZBrush's keys to Blender's Sculpt Mode (zbrush_keys.py).
+# Gaussian splats (Blender 5.3+: point clouds of type 3D Gaussian Splat) travel the same way as standard 3DGS PLY
+# files (splats.py): positions, scales, rotations, opacity and spherical harmonics, with the object's matrix_world
+# beside them. Blender imports splats itself but cannot export them: File > Export > Gaussian Splats (.ply) here
+# does, and a dropped .splat file (the compact web format) imports like a PLY. On older Blenders the splat parts
+# say so and do nothing.
+#
+# The preference "Classic sculpting keys in Sculpt Mode" adds the classic keys to Blender's Sculpt Mode (classic_keys.py).
 
 bl_info = {  # legacy add-on install (Blender 4.2+ reads blender_manifest.toml instead)
     "name": "SculptForge Bridge",
     "author": "SculptForge contributors",
-    "version": (0, 7, 0),
+    "version": (1, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > SculptForge, Object menu, File > Import / Export",
-    "description": "Send meshes to SculptForge and back, updating the objects in place",
+    "description": "Send meshes and Gaussian splats to SculptForge and back, updating the objects in place",
     "doc_url": "https://sculptforge.app/guide/blender.html",
     "category": "Import-Export",
 }
 
 import contextlib
 import os
+import tempfile
 import time
 import traceback
 
 import bpy
 import numpy as np
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper, poll_file_object_drop
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, StringProperty
 
-from . import exchange, zbrush_keys
+from . import exchange, classic_keys, splats as splat_io
 
 APPLIED_KEY = "sculptforge_applied_modifiers"
 MASK = ".sculpt_mask"
@@ -44,6 +52,9 @@ class _State:
     launched = 0.0       # when this session last started SculptForge (time.time())
     seen = -1            # revision last loaded (or present when the add-on started)
     message = ""         # last result, shown in the panel
+    carried = []         # (seam edges, UV maps, UV maps that could not be carried) carried over by the receive in progress
+    reset = []           # UV maps the receive in progress had to reset (rebuilt mesh, Carry seams and UV maps off)
+    notes = []           # what the send in progress could not carry (Multires levels)
 
 
 state = _State()
@@ -74,7 +85,7 @@ def _get(collection, prop, count, dtype, width=1):
 
 
 def mesh_topology(me, mirrored=False):
-    """(loops, face_polygon, faces) of the GoZ faces for `me` (exchange.polygon_corners)."""
+    """(loops, face_polygon, faces) of the Bridge file faces for `me` (exchange.polygon_corners)."""
     starts = _get(me.polygons, "loop_start", len(me.polygons), np.int32)
     totals = _get(me.polygons, "loop_total", len(me.polygons), np.int32)
     loop_vert = _get(me.loops, "vertex_index", len(me.loops), np.int32)
@@ -83,7 +94,7 @@ def mesh_topology(me, mirrored=False):
 
 
 def mesh_arrays(me, mirrored):
-    """Everything write_goz takes, from a Blender mesh (object space)."""
+    """Everything write_bridge takes, from a Blender mesh (object space)."""
     nv = len(me.vertices)
     loops, face_poly, faces, loop_vert = mesh_topology(me, mirrored)
     out = {"positions": _get(me.vertices, "co", nv, np.float32, 3), "faces": faces}
@@ -180,6 +191,103 @@ def write_attributes(me, g, loops, corner, face_poly, names):
         sets.data.foreach_set("value", values)
 
 
+def carry_source(me, active):
+    """What a rebuilt mesh can take over from `me` before its geometry goes: its seams and the UV maps other than
+    `active` (the one SculptForge sends; "" when it sends none, then every map is carried). Per map, the pieces of
+    the surface its UVs cut it into (the islands), so a new face can look up its own island only. None when there is
+    nothing to carry."""
+    others = [layer.name for layer in me.uv_layers if layer.name != active]
+    ne, nl, nf, nv = len(me.edges), len(me.loops), len(me.polygons), len(me.vertices)
+    seam = np.zeros(ne, dtype=bool)
+    if ne:
+        try:
+            me.edges.foreach_get("use_seam", seam)
+        except (TypeError, RuntimeError):
+            seam = np.fromiter((e.use_seam for e in me.edges), dtype=bool, count=ne)
+    if not others and not seam.any():
+        return None
+    src = {"co": _get(me.vertices, "co", nv, np.float32, 3).astype(np.float64), "layers": {}, "labels": {}, "seam_labels": None, "seam_near": None,
+           "active": me.uv_layers.active.name if me.uv_layers.active else "",
+           "render": next((layer.name for layer in me.uv_layers if layer.active_render), "")}
+    if not len(me.loops):
+        return src
+    starts = _get(me.polygons, "loop_start", nf, np.int32)
+    totals = np.diff(np.append(starts, nl)).astype(np.int32)  # (loop_total is gone in newer Blenders)
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    src["tri_verts"] = _get(me.loop_triangles, "vertices", nt, np.int32, 3)
+    src["tri_loops"] = _get(me.loop_triangles, "loops", nt, np.int32, 3)
+    src["tri_poly"] = _get(me.loop_triangles, "polygon_index", nt, np.int32)
+    src["layers"] = {name: _get(me.uv_layers[name].data, "uv", nl, np.float32, 2) for name in others}
+    src["labels"], src["seam_labels"], src["seam_near"] = exchange.carry_pieces(
+        starts, totals, _get(me.loops, "vertex_index", nl, np.int32), _get(me.loops, "edge_index", nl, np.int32), seam, src["layers"])
+    return src
+
+
+def _nearest_in(src):
+    """`exchange.carry_maps`' nearest(tris, points): the closest of the old triangles `tris` to each point."""
+    from mathutils import bvhtree
+    old, tri_verts = src["co"], src["tri_verts"]
+
+    def nearest(tris, points):
+        tris = np.arange(len(tri_verts)) if tris is None else tris
+        used, compact = np.unique(tri_verts[tris], return_inverse=True)
+        tree = bvhtree.BVHTree.FromPolygons(old[used].tolist(), compact.reshape(-1, 3).tolist())
+        hit = np.zeros((len(points), 3))
+        index = np.zeros(len(points), dtype=np.int64)
+        for i, q in enumerate(points.tolist()):
+            location, _normal, found, _dist = tree.find_nearest(q)
+            if found is None:  # (never for a mesh with triangles)
+                location, found = q, 0
+            hit[i] = location
+            index[i] = found
+        return tris[index], hit
+
+    return nearest
+
+
+def carry_over(me, src, active, sent=False):
+    """Puts the seams and UV maps of `carry_source` on the rebuilt `me` (see exchange.carry_maps); `active` is the
+    UV map to leave active, `sent` that SculptForge sent its UVs (they are in `me` already). Returns (number of
+    seam edges, number of UV maps, names of the UV maps that could not be carried)."""
+    nv, nl, nf, ne = len(me.vertices), len(me.loops), len(me.polygons), len(me.edges)
+    co = _get(me.vertices, "co", nv, np.float32, 3).astype(np.float64)
+    seams, maps, dropped = 0, 0, []
+    if not nl or "tri_verts" not in src or not len(src["tri_verts"]):
+        return seams, maps, list(src["layers"])
+    starts = _get(me.polygons, "loop_start", nf, np.int32)
+    totals = np.diff(np.append(starts, nl)).astype(np.int32)
+    loop_vert = _get(me.loops, "vertex_index", nl, np.int32)
+    loop_edge = _get(me.loops, "edge_index", nl, np.int32)
+    layer = me.uv_layers.get(active) if sent else None
+    sent_uv = _get(layer.data, "uv", nl, np.float32, 2) if layer is not None else None
+    got, seam = exchange.carry_maps(src, co, loop_vert, starts, totals, loop_edge, ne, sent_uv, _nearest_in(src))
+    for name, uv in got.items():
+        layer = me.uv_layers.get(name)
+        if layer is None:
+            try:
+                layer = me.uv_layers.new(name=name)
+            except RuntimeError:  # (more UV maps than Blender allows)
+                dropped.append(name)
+                continue
+        layer.data.foreach_set("uv", uv.ravel())
+        maps += 1
+    for name in (active, src.get("active", "")):  # (by name: adding a layer moves the others)
+        if name and me.uv_layers.get(name) is not None:
+            me.uv_layers.active = me.uv_layers[name]
+            break
+    if src.get("render") and me.uv_layers.get(src["render"]) is not None:
+        me.uv_layers[src["render"]].active_render = True
+    if seam is not None:
+        try:
+            me.edges.foreach_set("use_seam", seam)
+        except (TypeError, RuntimeError):
+            for i in np.flatnonzero(seam).tolist():
+                me.edges[i].use_seam = True
+        seams = int(seam.sum())
+    return seams, maps, dropped
+
+
 def update_object(obj, g):
     """Puts a received mesh (world space) into an existing object, keeping its transform, materials and
     modifiers. Returns "updated" (same topology: positions and attributes only) or "rebuilt"."""
@@ -204,9 +312,18 @@ def update_object(obj, g):
             g.faces, g.uvs = exchange.reverse_faces(g.faces, g.uvs)
         if me.shape_keys is not None:
             obj.shape_key_clear()
+        p = prefs()
+        sends_uv = g.uvs is not None
+        keep = names["uv"] if sends_uv else ""  # (SculptForge's map is written below; with none sent, every map is carried)
+        carry = carry_source(me, keep) if p is not None and p.carry_uv_seams else None
+        lost = [layer.name for layer in me.uv_layers if layer.name != keep] if carry is None else []
         loops = set_geometry(me, positions, g.faces)
         corner = np.tile(np.arange(4), (len(g.faces), 1))
         write_attributes(me, g, loops, corner, np.arange(len(g.faces)), names)
+        if carry is not None:
+            state.carried.append(carry_over(me, carry, names["uv"], sends_uv))
+        elif lost:
+            state.reset.extend(lost)
         result = "rebuilt"
     me.update()
     return result
@@ -238,6 +355,165 @@ def apply_shapes(obj, path):
     return len(shapes)
 
 
+# --------------------------------------------------------------------------------------------------
+# Divide levels <-> the Multires modifier (exchange.multires_pairing explains the pairing). Blender keeps one
+# displacement field at the top level (the lower levels it shows are samples of it), so the top level is what is
+# carried exactly, and the modifier gets as many levels as SculptForge's Divide made.
+# --------------------------------------------------------------------------------------------------
+
+
+def multires_modifier(obj):
+    """The object's first Multires modifier with levels, or None."""
+    return next((m for m in obj.modifiers if m.type == "MULTIRES" and m.total_levels > 0 and m.show_viewport), None)
+
+
+def _vertex_nearest(a, b):
+    """exchange.nearest_vertices with a KD tree."""
+    from mathutils import kdtree
+    tree = kdtree.KDTree(len(b))
+    for i, q in enumerate(np.asarray(b).tolist()):
+        tree.insert(q, i)
+    tree.balance()
+    index = np.empty(len(a), dtype=np.int64)
+    dist = np.empty(len(a))
+    for i, q in enumerate(np.asarray(a).tolist()):
+        _co, index[i], dist[i] = tree.find(q)
+    return index, dist
+
+
+@contextlib.contextmanager
+def _active(context, *objects):
+    """The first of `objects` active, all selected, for operators that work on the active object."""
+    with context.temp_override(object=objects[0], active_object=objects[0], selected_objects=list(objects),
+                               selected_editable_objects=list(objects)):
+        yield
+
+
+@contextlib.contextmanager
+def _scratch_object(context, data, name=".sculptforge_multires"):
+    """A temporary object in the scene (the dependency graph only evaluates what the scene holds), removed again
+    with its mesh."""
+    tmp = bpy.data.objects.new(name, data)
+    context.scene.collection.objects.link(tmp)
+    try:
+        yield tmp
+    finally:
+        bpy.data.objects.remove(tmp)
+        if data.users == 0:
+            bpy.data.meshes.remove(data)
+
+
+@contextlib.contextmanager
+def _multires_clone(context, obj, mod):
+    """A copy of `obj` (mesh copied: its displacement comes along) with the modifier `mod` as its only modifier, in
+    the scene, removed again."""
+    clone = obj.copy()
+    clone.data = obj.data.copy()
+    data = clone.data
+    for m in list(clone.modifiers):
+        if m.name != mod.name:
+            clone.modifiers.remove(m)
+    context.scene.collection.objects.link(clone)
+    try:
+        yield clone
+    finally:
+        bpy.data.objects.remove(clone)
+        if data.users == 0:
+            bpy.data.meshes.remove(data)
+
+
+def _evaluated_mesh_arrays(context, obj):
+    """(positions, faces) of `obj` evaluated with its modifiers, object space."""
+    context.view_layer.update()
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    me = evaluated.to_mesh()
+    try:
+        if len(me.polygons) and int(_get(me.polygons, "loop_total", len(me.polygons), np.int32).max()) > 4:
+            raise ValueError("the levels have n-gons")
+        return _get(me.vertices, "co", len(me.vertices), np.float64, 3), mesh_topology(me)[2]
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def multires_arrays(context, obj, mod):
+    """(top, pure) for sending: the object's Multires modifier evaluated at its top level, and the object's base
+    subdivided the same number of levels without displacement; each (positions, faces) in object space."""
+    n = mod.total_levels
+    with _multires_clone(context, obj, mod) as clone:
+        clone.modifiers[mod.name].levels = n
+        top = _evaluated_mesh_arrays(context, clone)
+    # The same mesh without displacement (its edges and faces in the same order, so Blender numbers the subdivided
+    # vertices the same way as in `top`): the levels above the base deleted, then subdivided again.
+    with _multires_clone(context, obj, mod) as clone:
+        clone_mod = clone.modifiers[mod.name]
+        clone_mod.levels = 0
+        with _active(context, clone):
+            bpy.ops.object.multires_higher_levels_delete(modifier=clone_mod.name)
+            for _ in range(n):
+                bpy.ops.object.multires_subdivide(modifier=clone_mod.name, mode="CATMULL_CLARK")
+        clone_mod.levels = n
+        return top, _evaluated_mesh_arrays(context, clone)
+
+
+_MULTIRES_SETTINGS = ("name", "quality", "uv_smooth", "boundary_smooth", "use_creases", "use_custom_normals",
+                      "show_only_control_edges", "show_render", "show_in_editmode")
+
+
+def apply_multires(context, obj, info, folder):
+    """Rebuilds `obj`'s Multires modifier from SculptForge's Divide levels (the manifest entry's "multires"): the
+    modifier gets `levels` levels and the top level's shape. Returns the number of levels; ValueError (saying why)
+    leaves the object without a Multires modifier."""
+    n = int(info.get("levels", 0))
+    if n < 1 or n > 16:
+        raise ValueError("no usable levels")
+    if exchange.multires_too_big(len(obj.data.polygons), n):
+        raise ValueError("%d levels of %d faces is more than %d million faces" % (
+            n, len(obj.data.polygons), exchange.MULTIRES_MAX_FACES // 1000000))
+    for name in (info.get("top"), info.get("pure")):
+        if not exchange.plain_file_name(name):
+            raise ValueError("a bad file name %r" % (name,))
+    top = exchange.read_bridge(os.path.join(folder, info["top"]))
+    pure = exchange.read_bridge(os.path.join(folder, info["pure"]))
+    to_local = np.linalg.inv(np.array(obj.matrix_world, dtype=np.float64))
+    top_co = exchange.transform_points(to_local, top.positions)
+    pure_co = exchange.transform_points(to_local, pure.positions)
+    old = next((m for m in obj.modifiers if m.type == "MULTIRES"), None)
+    index = None if old is None else list(obj.modifiers).index(old)
+    settings = {} if old is None else {k: getattr(old, k) for k in _MULTIRES_SETTINGS if hasattr(old, k)}
+    for m in [m for m in obj.modifiers if m.type == "MULTIRES"]:
+        obj.modifiers.remove(m)
+    mod = obj.modifiers.new(settings.get("name", "Multires"), "MULTIRES")
+    for k, v in settings.items():
+        try:
+            setattr(mod, k, v)
+        except (AttributeError, TypeError, ValueError):
+            pass  # (read-only here, or a value this Blender doesn't know)
+    try:
+        with _active(context, obj):
+            for _ in range(n):
+                bpy.ops.object.multires_subdivide(modifier=mod.name, mode="CATMULL_CLARK")
+        mod.levels = mod.sculpt_levels = mod.render_levels = n
+        # Blender's own numbering of the top level (the object evaluated with its Multires modifier alone).
+        with _multires_clone(context, obj, mod) as clone:
+            blender_pure, blender_faces = _evaluated_mesh_arrays(context, clone)
+            pair = exchange.multires_pairing(pure_co, pure.faces, blender_pure, blender_faces, _vertex_nearest)
+            shape = bpy.data.meshes.new_from_object(clone.evaluated_get(context.evaluated_depsgraph_get()))
+        shape.vertices.foreach_set("co", np.ascontiguousarray(exchange.multires_target(top_co, pair), dtype=np.float32).ravel())
+        shape.update()
+        with _scratch_object(context, shape) as goal, _active(context, obj, goal):
+            result = bpy.ops.object.multires_reshape(modifier=mod.name)
+        if "FINISHED" not in result:
+            raise ValueError("Blender would not reshape the Multires modifier")
+    except (ValueError, RuntimeError):
+        obj.modifiers.remove(mod)
+        raise
+    mod.levels = mod.sculpt_levels = mod.render_levels = n
+    if index is not None and index < len(obj.modifiers) - 1:
+        with _active(context, obj):
+            bpy.ops.object.modifier_move_to_index(modifier=mod.name, index=index)
+    return n
+
+
 def new_object(context, name, g):
     me = bpy.data.meshes.new(name)
     loops = set_geometry(me, g.positions, g.faces)
@@ -247,6 +523,159 @@ def new_object(context, name, g):
     collection = getattr(context, "collection", None) or context.scene.collection
     collection.objects.link(obj)
     return obj
+
+
+# --------------------------------------------------------------------------------------------------
+# Gaussian splats (Blender 5.3+). A splat object is a point cloud of type GAUSSIAN_SPLAT with the attributes
+# "scale" (linear), "rotation" (quaternion), "radiance:base" (the band-0 coefficient and the linear opacity as a
+# colour) and "radiance:sh_<k>" (the higher bands, one vector per coefficient).
+# --------------------------------------------------------------------------------------------------
+
+SPLAT_TYPE = "GAUSSIAN_SPLAT"
+NEEDS_53 = "Gaussian splats need Blender 5.3 or newer"
+
+
+def splats_supported():
+    try:
+        return SPLAT_TYPE in bpy.types.PointCloud.bl_rna.properties["type"].enum_items.keys()
+    except (AttributeError, KeyError):
+        return False
+
+
+def is_splat_object(obj):
+    return obj is not None and obj.type == "POINTCLOUD" and getattr(obj.data, "type", None) == SPLAT_TYPE
+
+
+def selected_splats(context):
+    found = [o for o in context.selected_objects if is_splat_object(o)]
+    if not found and is_splat_object(context.active_object):
+        found = [context.active_object]
+    return found
+
+
+_VALUE_PROPS = {"FLOAT_VECTOR": ("vector",), "FLOAT_COLOR": ("color",), "FLOAT": ("value",),
+                "QUATERNION": ("value",), "FLOAT4": ("value", "vector", "color")}
+slow_reads = []  # attributes that had to be read element by element (a test checks there are none)
+
+
+def _attribute_values(pc, name, width, count):
+    """Attribute `name` of a point cloud as float32 (count, width), or None when it is missing."""
+    attr = pc.attributes.get(name)
+    if attr is None or len(attr.data) != count:
+        return None
+    out = np.empty(count * width, dtype=np.float32)
+    if count:
+        for prop in _VALUE_PROPS.get(attr.data_type, ()):
+            try:
+                attr.data.foreach_get(prop, out)
+                return out.reshape(count, width)
+            except (AttributeError, TypeError, RuntimeError, ValueError):
+                continue
+        # (a type foreach_get does not take: read element by element, slowly)
+        slow_reads.append((name, attr.data_type))
+        for i, item in enumerate(attr.data):
+            out[i * width:(i + 1) * width] = list(getattr(item, "value", None) or getattr(item, "vector", None) or item.color)
+    return out.reshape(count, width)
+
+
+def splat_arrays(pc):
+    """The splats of a point cloud as splat_io.SplatArrays (object space). Raises ValueError when it lacks
+    what a splat has."""
+    pos = pc.attributes.get("position")
+    count = len(pos.data) if pos is not None else 0
+    positions = _attribute_values(pc, "position", 3, count)
+    scales = _attribute_values(pc, "scale", 3, count)
+    rotations = _attribute_values(pc, "rotation", 4, count)
+    base = _attribute_values(pc, "radiance:base", 4, count)
+    for what, found in (("position", positions), ("scale", scales), ("rotation", rotations), ("radiance:base", base)):
+        if found is None:
+            raise ValueError("This point cloud has no '%s' attribute: it is not a Gaussian splat" % what)
+    bands = []
+    while True:
+        band = _attribute_values(pc, "radiance:sh_%d" % len(bands), 3, count)
+        if band is None:
+            break
+        bands.append(band)
+    # Whole bands only: 3, 8 or 15 coefficients beyond the first.
+    usable = max((k for k in (0, 3, 8, 15) if k <= len(bands)), default=0)
+    sh = np.empty((count, usable + 1, 3), dtype=np.float32)
+    sh[:, 0, :] = base[:, :3]
+    for k in range(usable):
+        sh[:, k + 1, :] = bands[k]
+    return splat_io.SplatArrays(positions, rotations, scales, base[:, 3], sh)
+
+
+def _matrix_rows(obj):
+    return [list(row) for row in obj.matrix_world]
+
+
+def _write_splats(objects, folder, prefix):
+    """The first splat object as a PLY file in `folder`; returns its manifest entries (a scene holds one capture)."""
+    entries = []
+    for obj in objects[:1]:
+        arrays = splat_arrays(obj.data)
+        if len(arrays) == 0:
+            continue
+        file = "%ssplats%s" % (prefix, ".ply")
+        splat_io.write_ply(os.path.join(folder, file), arrays)
+        entries.append({"name": obj.name, "file": file, "matrix_world": _matrix_rows(obj)})
+    return entries
+
+
+def import_splat_ply(context, path, name, matrix=None):
+    """Blender's own PLY import of a splat file (it decodes opacity and scale itself), as the object `name`, placed
+    by `matrix` (rows). An object of that name that is a splat cloud takes the new data instead (its collections,
+    materials and modifiers stay). Returns (object, whether it replaced one). Raises ValueError when Blender does
+    not read the file as splats."""
+    if not splats_supported():
+        raise ValueError(NEEDS_53)
+    before = {o.name for o in bpy.data.objects}
+    try:
+        bpy.ops.wm.ply_import(filepath=path, forward_axis="Y", up_axis="Z")
+    except RuntimeError as e:
+        raise ValueError("Blender cannot import %s: %s" % (os.path.basename(path), e))
+    fresh = [o for o in bpy.data.objects if o.name not in before]
+    new = next((o for o in fresh if is_splat_object(o)), None)
+    if new is None:
+        for o in fresh:  # (a mesh: the file was not a splat file)
+            bpy.data.objects.remove(o)
+        raise ValueError("Blender did not read %s as Gaussian splats" % os.path.basename(path))
+    replaced = False
+    old = bpy.data.objects.get(name)
+    if old is not None and old is not new and is_splat_object(old) and old.library is None:
+        try:
+            old_data = old.data
+            old.data = new.data
+            bpy.data.objects.remove(new)
+            if old_data.users == 0:
+                bpy.data.pointclouds.remove(old_data)
+            new, replaced = old, True
+        except (AttributeError, TypeError, RuntimeError):
+            bpy.data.objects.remove(old)
+    new.name = name
+    new.data.name = name
+    if matrix is not None:
+        new.matrix_world = matrix
+    return new, replaced
+
+
+def _entry_matrix(entry):
+    rows = entry.get("matrix_world")
+    if not rows:
+        return None
+    import mathutils
+    return mathutils.Matrix(rows)
+
+
+def import_dot_splat(context, path):
+    """A .splat file (the compact web format) as a splat object: written out as a PLY, which Blender imports."""
+    arrays = splat_io.read_dot_splat(path)
+    name = os.path.splitext(os.path.basename(path))[0]
+    with tempfile.TemporaryDirectory(prefix="sculptforge_splat_") as tmp:
+        ply = os.path.join(tmp, name + ".ply")
+        splat_io.write_ply(ply, arrays)
+        obj, _ = import_splat_ply(context, ply, name)
+    return obj, len(arrays)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -299,8 +728,28 @@ def _object_mode(context, objects):
 # --------------------------------------------------------------------------------------------------
 
 
+def shape_key_offsets(me):
+    """A mesh's shape keys as SculptForge sculpt layers: (name, weight, indices, offsets) for each key but the Basis,
+    the offsets (N, 3) being its points minus the Basis's (object space, Blender's axes; only moved points listed), at
+    the key's current value, in the order of Blender's key list. Empty when it has none. Each key counts against the
+    Basis, not against its "relative to" key, so a layer is the whole shape the key makes."""
+    keys = me.shape_keys
+    if keys is None or len(keys.key_blocks) < 2:
+        return []
+    nv = len(me.vertices)
+    basis = _get(keys.reference_key.data, "co", nv, np.float64, 3)
+    shapes = []
+    for key in keys.key_blocks:
+        if key == keys.reference_key or len(key.data) != nv:
+            continue
+        off = _get(key.data, "co", nv, np.float64, 3) - basis
+        idx = np.nonzero(np.any(off != 0.0, axis=1))[0]
+        shapes.append((key.name, key.value, idx, off[idx]))
+    return shapes
+
+
 def _write_objects(context, objects, folder, prefix, apply):
-    """The objects' .GoZ files in `folder`; returns their manifest entries."""
+    """The objects' Bridge files in `folder`; returns their manifest entries."""
     depsgraph = context.evaluated_depsgraph_get() if apply else None
     entries = []
     for k, obj in enumerate(objects):
@@ -319,9 +768,29 @@ def _write_objects(context, objects, folder, prefix, apply):
                 del obj[APPLIED_KEY]
         if len(arrays["faces"]) == 0:
             continue
-        file = "%s%03d.GoZ" % (prefix, k)
-        exchange.write_goz(os.path.join(folder, file), obj.name, **arrays)
-        entries.append({"name": obj.name, "file": file, "matrix_world": [list(row) for row in obj.matrix_world]})
+        file = "%s%03d%s" % (prefix, k, exchange.EXT)
+        exchange.write_bridge(os.path.join(folder, file), obj.name, **arrays)
+        entry = {"name": obj.name, "file": file, "matrix_world": [list(row) for row in obj.matrix_world]}
+        mod = None if apply or obj.data.shape_keys is not None else multires_modifier(obj)
+        if mod is not None:
+            # Divide levels: the base is the object above; the top level and its smooth twin ride along.
+            try:
+                top, pure = multires_arrays(context, obj, mod)
+                stem = "%s%03d" % (prefix, k)
+                for tag, (co, faces) in (("top", top), ("pure", pure)):
+                    if mirrored:
+                        faces = exchange.reverse_faces(faces)[0]
+                    exchange.write_bridge(os.path.join(folder, "%s.%s%s" % (stem, tag, exchange.EXT)), obj.name, co, faces)
+                entry["multires"] = {"levels": mod.total_levels, "top": "%s.top%s" % (stem, exchange.EXT),
+                                     "pure": "%s.pure%s" % (stem, exchange.EXT)}
+            except (ValueError, RuntimeError) as e:
+                state.notes.append("%s: Multires levels not sent (%s)" % (obj.name, e))
+        # Shape keys travel as sculpt layers (with modifiers applied the mesh is another one: its keys are baked in).
+        shapes = [] if apply else shape_key_offsets(obj.data)
+        if shapes:
+            entry["shapes"] = "%s%03d.shapes" % (prefix, k)
+            exchange.write_shapes(os.path.join(folder, entry["shapes"]), len(obj.data.vertices), shapes)
+        entries.append(entry)
     return entries
 
 
@@ -332,23 +801,38 @@ def send(context):
     objects = [o for o in context.selected_objects if o.type == "MESH"]
     if not objects and context.active_object is not None and context.active_object.type == "MESH":
         objects = [context.active_object]
-    if not objects:
-        return "ERROR", "Select one or more mesh objects to send"
+    splat_objects = selected_splats(context)
+    if not objects and not splat_objects:
+        return "ERROR", "Select one or more mesh objects (or a Gaussian splat object) to send"
     apply = p is not None and p.modifiers == "APPLY"
     folder = exchange.outbox(root)
     first = not os.path.isdir(folder)
     os.makedirs(folder, exist_ok=True)
     prefix = exchange.next_file_prefix(folder)
+    state.notes = []
     try:
         with _object_mode(context, objects):
             entries = _write_objects(context, objects, folder, prefix, apply)
     except RuntimeError as e:
         return "ERROR", "Leave %s to send to SculptForge (%s)" % (context.mode.replace("_", " ").title(), e)
-    if not entries:
-        return "ERROR", "The selected meshes have no faces"
-    exchange.write_manifest(folder, entries, bpy.app.version_string)
+    try:
+        splat_entries = _write_splats(splat_objects, folder, prefix)
+    except ValueError as e:
+        return "ERROR", str(e)
+    if not entries and not splat_entries:
+        return "ERROR", "The selected meshes have no faces" if objects else "The selected splat object has no splats"
+    exchange.write_manifest(folder, entries, bpy.app.version_string, splat_entries)
     state.sent = True
     count = "%d object%s" % (len(entries), "" if len(entries) == 1 else "s")
+    levels = sum(1 for e in entries if "multires" in e)
+    if levels:
+        count += " (%d with Divide levels as Multires)" % levels
+    if state.notes:
+        count += "; " + "; ".join(state.notes)
+    if splat_entries:
+        count = ("%s and " % count if entries else "") + "the Gaussian splats \"%s\"" % splat_entries[0]["name"]
+        if len(splat_objects) > 1:
+            count += " (SculptForge holds one splat capture: the others stay here)"
     # A running SculptForge loads it within a second. It beats only once the folder exists, and one this session
     # started may still be starting: wait for its heartbeat rather than start a second one.
     starting = time.time() - state.launched < 60.0
@@ -366,6 +850,16 @@ def send(context):
     return "INFO", "Sent %s; starting SculptForge" % count
 
 
+def _receive_multires(context, obj, info, folder, notes):
+    """apply_multires, with what went wrong in `notes`. Returns 1 when the modifier was rebuilt."""
+    try:
+        apply_multires(context, obj, info, folder)
+        return 1
+    except (ValueError, RuntimeError, OSError, KeyError) as e:
+        notes.append("%s: Divide levels not rebuilt as Multires (%s)" % (obj.name, e))
+        return 0
+
+
 def receive(context):
     """Loads what SculptForge sent into the scene. Returns (level, message)."""
     root = exchange_root()
@@ -378,11 +872,12 @@ def receive(context):
         return "ERROR", "Nothing has been sent from SculptForge yet (File > Blender > Send to Blender)"
     state.seen = int(manifest.get("revision", 0))
     entries = manifest.get("objects", [])
+    splat_entries = manifest.get("splats", [])
     meshes = []
     for entry in entries:
         try:
-            meshes.append((entry.get("name") or "Object", exchange.read_goz(os.path.join(folder, entry["file"])),
-                           os.path.join(folder, entry["shapes"]) if entry.get("shapes") else None))
+            meshes.append((entry.get("name") or "Object", exchange.read_bridge(os.path.join(folder, entry["file"])),
+                           os.path.join(folder, entry["shapes"]) if entry.get("shapes") else None, entry.get("multires")))
         except (OSError, ValueError) as e:
             return "ERROR", "Cannot read %s from SculptForge: %s" % (entry.get("name", "?"), e)
 
@@ -390,23 +885,42 @@ def receive(context):
         obj = bpy.data.objects.get(name)
         return obj if obj is not None and obj.type == "MESH" and obj.library is None else None
 
+    imported = []
+    skipped = ""
+    for entry in splat_entries[:1]:
+        try:
+            obj, replaced = import_splat_ply(context, os.path.join(folder, entry["file"]), entry.get("name") or "Splats",
+                                             _entry_matrix(entry))
+            imported.append((obj, replaced))
+        except ValueError as e:
+            if not meshes and str(e) == NEEDS_53:
+                return "ERROR", "SculptForge sent Gaussian splats. %s (this is Blender %s)" % (NEEDS_53, bpy.app.version_string)
+            skipped = "; the splats were skipped: %s" % e
     counts = {"updated": 0, "rebuilt": 0, "new": 0}
+    state.carried = []
+    state.reset = []
     disabled = 0
     keys = 0
+    levels = 0
+    levels_note = []
     previous = context.mode
     try:
-        with _object_mode(context, [target(n) for n, _, _ in meshes]):  # back to the previous mode afterwards
-            for name, g, shapes in meshes:
+        with _object_mode(context, [target(n) for n, _, _, _ in meshes]):  # back to the previous mode afterwards
+            for name, g, shapes, multires in meshes:
                 obj = target(name)
                 if obj is None:
                     obj = new_object(context, name, g)
                     counts["new"] += 1
                     if shapes:
                         keys += apply_shapes(obj, shapes)
+                    if multires:
+                        levels += _receive_multires(context, obj, multires, folder, levels_note)
                     continue
                 counts[update_object(obj, g)] += 1
                 if shapes:
                     keys += apply_shapes(obj, shapes)
+                if multires:
+                    levels += _receive_multires(context, obj, multires, folder, levels_note)
                 applied = obj.get(APPLIED_KEY)
                 if applied is not None:  # those modifiers are in the mesh now
                     for m in obj.modifiers:
@@ -423,11 +937,30 @@ def receive(context):
         parts.append("%d with new topology" % counts["rebuilt"])
     if counts["new"]:
         parts.append("%d new" % counts["new"])
-    message = "Received %d object%s from SculptForge (%s)" % (len(meshes), "" if len(meshes) == 1 else "s", ", ".join(parts))
+    if imported:
+        obj, replaced = imported[0]
+        parts.append("Gaussian splats %s" % ("updated" if replaced else "new"))
+    message = "Received %d object%s from SculptForge (%s)" % (len(meshes) + len(imported),
+                                                              "" if len(meshes) + len(imported) == 1 else "s", ", ".join(parts))
+    message += skipped
     if disabled:
         message += "; turned off %d modifier%s applied when sending" % (disabled, "" if disabled == 1 else "s")
     if keys:
         message += "; %d shape key%s" % (keys, "" if keys == 1 else "s")
+    if levels:
+        message += "; Multires rebuilt on %d object%s" % (levels, "" if levels == 1 else "s")
+    if levels_note:
+        message += "; " + "; ".join(levels_note)
+    if state.carried:
+        message += "; carried %d seam edge%s and %d UV map%s over to the new faces" % (
+            sum(c[0] for c in state.carried), "" if sum(c[0] for c in state.carried) == 1 else "s",
+            sum(c[1] for c in state.carried), "" if sum(c[1] for c in state.carried) == 1 else "s")
+        dropped = [name for c in state.carried for name in c[2]]
+        if dropped:
+            message += "; could not carry the UV map%s %s (Blender's limit on UV maps)" % ("" if len(dropped) == 1 else "s", ", ".join(dropped))
+    if state.reset:
+        message += "; the new faces start without the UV map%s %s (turn on Carry seams and UV maps to keep them)" % (
+            "" if len(state.reset) == 1 else "s", ", ".join(state.reset))
     return "INFO", message
 
 
@@ -470,14 +1003,14 @@ def _poll_inbox():
 class SCULPTFORGE_OT_send(bpy.types.Operator):
     bl_idname = "sculptforge.send"
     bl_label = "Send to SculptForge"
-    bl_description = ("Send the selected meshes to SculptForge (starting it if needed); each becomes a Part. "
+    bl_description = ("Send the selected meshes (and a Gaussian splat object, Blender 5.3+) to SculptForge, starting it if needed; each mesh becomes a Part. "
                       "Send them back from SculptForge with File > Blender > Send to Blender")
     bl_options = {"REGISTER"}
 
     @classmethod
     def poll(cls, context):
         return any(o.type == "MESH" for o in context.selected_objects) or (
-            context.active_object is not None and context.active_object.type == "MESH")
+            context.active_object is not None and context.active_object.type == "MESH") or bool(selected_splats(context))
 
     def execute(self, context):
         level, state.message = send(context)
@@ -498,6 +1031,98 @@ class SCULPTFORGE_OT_receive(bpy.types.Operator):
         return {"CANCELLED"} if level == "ERROR" else {"FINISHED"}
 
 
+class SCULPTFORGE_OT_export_splats(bpy.types.Operator, ExportHelper):
+    bl_idname = "sculptforge.export_splats"
+    bl_label = "Gaussian Splats (.ply)"
+    bl_description = ("Save the selected Gaussian splat object as a standard 3D Gaussian Splatting PLY (positions, scales, "
+                      "rotations, opacity and spherical harmonics), which SculptForge and most splat tools open. "
+                      "Blender 5.3 imports splats but does not export them")
+    bl_options = {"REGISTER"}
+
+    filename_ext = ".ply"
+    filter_glob: StringProperty(default="*.ply", options={"HIDDEN"})
+    world_space: BoolProperty(
+        name="Apply Object Transform",
+        description="Write the splats where the object puts them (move, rotate, scale; their view-dependent colour "
+                    "turns with them). Off: as they are in the object",
+        default=True)
+
+    @classmethod
+    def poll(cls, context):
+        return bool(selected_splats(context))
+
+    def invoke(self, context, event):
+        if not splats_supported():
+            self.report({"ERROR"}, NEEDS_53)
+            return {"CANCELLED"}
+        objects = selected_splats(context)
+        if objects:
+            self.filepath = bpy.path.clean_name(objects[0].name) + ".ply"
+        return ExportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        objects = selected_splats(context)
+        if not objects:
+            self.report({"ERROR"}, "Select a Gaussian splat object")
+            return {"CANCELLED"}
+        obj = objects[0]
+        try:
+            arrays = splat_arrays(obj.data)
+            if self.world_space:
+                arrays = splat_io.baked(arrays, np.array(obj.matrix_world))
+            if len(arrays) == 0:
+                raise ValueError("The splat object has no splats")
+            splat_io.write_ply(self.filepath, arrays)
+        except (ValueError, OSError) as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Saved %d splats to %s" % (len(arrays), self.filepath))
+        return {"FINISHED"}
+
+
+class SCULPTFORGE_OT_import_splat(bpy.types.Operator, ImportHelper):
+    bl_idname = "sculptforge.import_splat"
+    bl_label = "Gaussian Splats (.splat)"
+    bl_description = "Import a .splat file (the compact format of web splat viewers) as a Gaussian splat object (Blender 5.3+)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".splat"
+    filter_glob: StringProperty(default="*.splat", options={"HIDDEN"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        if not splats_supported():
+            self.report({"ERROR"}, NEEDS_53)
+            return {"CANCELLED"}
+        return ImportHelper.invoke(self, context, event)
+
+    def execute(self, context):
+        if not splats_supported():
+            self.report({"ERROR"}, "%s (this is Blender %s)" % (NEEDS_53, bpy.app.version_string))
+            return {"CANCELLED"}
+        paths = [os.path.join(self.directory, f.name) for f in self.files] if self.directory and self.files else [self.filepath]
+        done = 0
+        for path in paths:
+            try:
+                import_dot_splat(context, path)
+                done += 1
+            except (ValueError, OSError) as e:
+                self.report({"ERROR"}, str(e))
+        return {"FINISHED"} if done else {"CANCELLED"}
+
+
+class SCULPTFORGE_FH_splat(bpy.types.FileHandler):
+    bl_idname = "SCULPTFORGE_FH_splat"
+    bl_label = "Gaussian Splats (.splat)"
+    bl_import_operator = "sculptforge.import_splat"
+    bl_file_extensions = ".splat"
+
+    @classmethod
+    def poll_drop(cls, context):
+        return poll_file_object_drop(context)
+
+
 class SCULPTFORGE_PT_panel(bpy.types.Panel):
     bl_label = "SculptForge"
     bl_space_type = "VIEW_3D"
@@ -514,6 +1139,7 @@ class SCULPTFORGE_PT_panel(bpy.types.Panel):
         if p is not None:
             layout.prop(p, "modifiers", text="Modifiers")
             layout.prop(p, "auto_receive")
+            layout.prop(p, "carry_uv_seams", text="Carry seams and UV maps")
         running = exchange.sculptforge_running(exchange_root(p))
         layout.label(text="SculptForge is running" if running else "SculptForge is not running",
                      icon="CHECKMARK" if running else "INFO")
@@ -557,13 +1183,20 @@ class SculptForgePreferences(bpy.types.AddonPreferences):
         name="Receive automatically",
         description="After a send, load what SculptForge sends back as soon as it arrives (checked once a second)",
         default=True)
-    zbrush_keys: BoolProperty(
-        name="ZBrush-style keys in Sculpt Mode",
-        description="S / U / O for Draw Size / Z Intensity / Focal Shift, B for the brush list, Space for the quick "
-                    "menu, Alt to dig in, Ctrl to mask, Ctrl+Shift to hide, D / Shift+D for SDiv... Turning it off "
+    carry_uv_seams: BoolProperty(
+        name="Carry seams and UV maps over a remesh",
+        description="When SculptForge changes an object's topology (a remesh, Add Level, Subdivide...), copy its seams "
+                    "and its other UV maps onto the new faces from the closest point of the old surface, instead of "
+                    "resetting them. Transferred UVs can stretch, or split across new edges, and a seam follows the "
+                    "new edges only roughly; it adds about 5 s per million face corners to the receive. Off: they are reset",
+        default=False)
+    classic_keys: BoolProperty(
+        name="Classic sculpting keys in Sculpt Mode",
+        description="S / U / O for Size / Intensity / Falloff, B for the brush list, Space for the quick "
+                    "menu, Alt to dig in, Ctrl to mask, Ctrl+Shift to hide, D / Shift+D for levels... Turning it off "
                     "removes them again and Blender's own keys are back",
         default=False,
-        update=lambda self, context: _apply_zbrush_keys(self))
+        update=lambda self, context: _apply_classic_keys(self))
 
     def draw(self, context):
         layout = self.layout
@@ -574,16 +1207,17 @@ class SculptForgePreferences(bpy.types.AddonPreferences):
         layout.label(text="Exchange folder: " + exchange_root(self))
         layout.prop(self, "modifiers")
         layout.prop(self, "auto_receive")
-        layout.prop(self, "zbrush_keys")
-        if self.zbrush_keys:
+        layout.prop(self, "carry_uv_seams")
+        layout.prop(self, "classic_keys")
+        if self.classic_keys:
             box = layout.box()
             col = box.column(align=True)
-            for zkey, what, *_ in zbrush_keys.key_table():
+            for zkey, what, *_ in classic_keys.key_table():
                 if zkey:
                     col.label(text="%s: %s" % (zkey, what))
             col.separator()
             col.label(text="Not in Blender:", icon="INFO")
-            for zkey, why in zbrush_keys.MISSING:
+            for zkey, why in classic_keys.MISSING:
                 col.label(text="%s: %s" % (zkey, why))
 
 
@@ -599,32 +1233,39 @@ def _export_menu(self, context):
 
 def _import_menu(self, context):
     self.layout.operator(SCULPTFORGE_OT_receive.bl_idname, text="SculptForge (receive)")
+    self.layout.operator(SCULPTFORGE_OT_import_splat.bl_idname)
 
 
-CLASSES = (SculptForgePreferences, SCULPTFORGE_OT_send, SCULPTFORGE_OT_receive, SCULPTFORGE_PT_panel)
+def _export_splats_menu(self, context):
+    self.layout.operator(SCULPTFORGE_OT_export_splats.bl_idname)
 
 
-def _apply_zbrush_keys(p=None):
+CLASSES = (SculptForgePreferences, SCULPTFORGE_OT_send, SCULPTFORGE_OT_receive, SCULPTFORGE_OT_export_splats,
+           SCULPTFORGE_OT_import_splat, SCULPTFORGE_FH_splat, SCULPTFORGE_PT_panel)
+
+
+def _apply_classic_keys(p=None):
     p = p or prefs()
-    if p is not None and p.zbrush_keys:
-        zbrush_keys.enable()
+    if p is not None and p.classic_keys:
+        classic_keys.enable()
     else:
-        zbrush_keys.disable()
+        classic_keys.disable()
 
 
-def _apply_zbrush_keys_later():
-    _apply_zbrush_keys()  # (the preferences are loaded by the time Blender runs timers)
+def _apply_classic_keys_later():
+    _apply_classic_keys()  # (the preferences are loaded by the time Blender runs timers)
     return None
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
-    zbrush_keys.register()
-    _apply_zbrush_keys()
-    bpy.app.timers.register(_apply_zbrush_keys_later, first_interval=0.1)
+    classic_keys.register()
+    _apply_classic_keys()
+    bpy.app.timers.register(_apply_classic_keys_later, first_interval=0.1)
     bpy.types.VIEW3D_MT_object.append(_object_menu)
     bpy.types.TOPBAR_MT_file_export.append(_export_menu)
+    bpy.types.TOPBAR_MT_file_export.append(_export_splats_menu)
     bpy.types.TOPBAR_MT_file_import.append(_import_menu)
     # What SculptForge sent before Blender started is not loaded by itself (Receive loads it).
     folder = exchange.inbox(exchange_root())
@@ -637,8 +1278,9 @@ def unregister():
     if bpy.app.timers.is_registered(_poll_inbox):
         bpy.app.timers.unregister(_poll_inbox)
     bpy.types.TOPBAR_MT_file_import.remove(_import_menu)
+    bpy.types.TOPBAR_MT_file_export.remove(_export_splats_menu)
     bpy.types.TOPBAR_MT_file_export.remove(_export_menu)
     bpy.types.VIEW3D_MT_object.remove(_object_menu)
-    zbrush_keys.unregister()  # (removes the ZBrush keys)
+    classic_keys.unregister()  # (removes the classic keys)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

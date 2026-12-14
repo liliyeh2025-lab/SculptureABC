@@ -8,7 +8,7 @@
 
 #include "core/Commands.h"
 #include "core/Masking.h"
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/Primitives.h"
 
 #include <algorithm>
@@ -88,7 +88,7 @@ TEST(radial_copies_count_and_order) {
         for (const SymCopy& c : mr) mirrored += c.handedness() < 0.0f;
         CHECK(mirrored == n);
     }
-    // X and Z mirrors make a half turn about Y, which an even radial count already has: no duplicates.
+    // X and Z mirrors make a half turn about Y, which an even radial copies already has: no duplicates.
     Symmetry xzr = radial(8, 1);
     xzr.x = xzr.z = true;
     CHECK(Sculptor::copies(xzr).size() == 16);
@@ -419,7 +419,7 @@ TEST(radial_sixteen_copies_on_a_dense_mesh_stays_interactive) {
     };
     const double ms = measure(radial(16, 1), 0.08f);
     std::printf("  radial 16 on %zu triangles, radius 0.08: %.2f ms per dab (all copies)\n", d.mesh.triangleCount(), ms);
-    CHECK(ms < 250.0); // (a loaded CI machine; typically a few ms)
+    CHECK(ms < timeLimit(250.0)); // (a loaded CI machine; typically a few ms)
     if (full) {
         for (float radius : {0.08f, 0.2f}) {
             const double x = measure(Symmetry{true, false, false}, radius);

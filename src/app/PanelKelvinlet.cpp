@@ -4,7 +4,7 @@
 // Kelvinlet brushes and Alpha / VDM from viewport in the app (core/Kelvinlet.h, core/ViewCapture.h):
 //   - KelvinGrab drags the grabbed point in the view plane, as Move does; KelvinTwist and KelvinScale act where
 //     the stroke began and a drag to the right turns clockwise / swells (to the left: back / pinches);
-//     KelvinSnake goes through snakeHookTo (PanelBrushes.cpp) and Detail Clone through the normal dabs.
+//     KelvinSnake goes through tendrilTo (PanelBrushes.cpp) and Detail Clone through the normal dabs.
 //   - Brush > Kelvinlet: Squash (Poisson's ratio), Sharpness, the Detail Clone spacing.
 //   - Capture from view (Ctrl+Alt+C): drag a square (or circle) over the model; a window shows the captured
 //     height alpha and VDM, their options, and Use / Save to library buttons.
@@ -52,29 +52,30 @@ bool App::kelvinStrokeBrush() const { return dragBrush(strokeBrush_) && !strokeR
 // ---------------------------------------------------------------------------
 
 void App::kelvinBegin(const RayHit& hit) {
-    const float pressure = pressureSize_ ? std::max(strokePressure(), 0.05f) : 1.0f;
+    // Full brush size, as Move: the press pressure of a pen is near zero, so Pressure > Size would shrink the grab (#122).
     kelvinCenter_ = hit.position;
-    kelvinRadius_ = radiusPx_ * pressure * camera_.worldPerPixel(hit.position, canvasHeight());
-    grabPlanePoint_ = grabLast_ = kelvinTarget_ = hit.position;
+    kelvinRadius_ = radiusPx_ * partCamera().worldPerPixel(hit.position, canvasHeight());
+    grabLast_ = kelvinTarget_ = hit.position;
     kelvinPending_ = 0.0f;
+    kelvinMaskHinted_ = false;
     kelvinLastX_ = lastX_;
     lastDabScreen_ = glm::vec2(lastX_, lastY_);
 }
 
 void App::kelvinTo(float x, float y) {
     if (strokeProbe_) strokeProbe_->emplace_back(x, y); // --measure-stroke counts each drag step as a dab
-    const float pressure = pressureStrength_ ? strokePressure() : 1.0f;
+    const float pressure = pressureStrengthOn() ? strokePressure() : 1.0f;
     kelvinAmount_ = std::min(1.0f, 2.0f * strength_) * pressure;
     if (strokeBrush_ == BrushType::KelvinGrab) {
         // The grabbed point follows the cursor in the plane through it facing the camera (as Move), or along the
         // normal (App::beginAlongNormal).
         glm::vec3 origin, dir;
-        canvasRay(x, y, origin, dir);
-        const glm::vec3 n = camera_.forward();
+        partRay(x, y, origin, dir);
+        const glm::vec3 n = partCamera().forward();
         const float denom = glm::dot(dir, n);
         if (strokeAlongNormal_) kelvinTarget_ = alongNormalTarget(x, y);
         else if (std::abs(denom) < 1e-6f) return;
-        else kelvinTarget_ = origin + dir * (glm::dot(grabPlanePoint_ - origin, n) / denom);
+        else kelvinTarget_ = origin + dir * (glm::dot(kelvinTarget_ - origin, n) / denom); // (through the grabbed point)
     } else {
         // Twist / Scale: the drag's sideways distance in brush radii (Alt reverses).
         const float dx = (x - kelvinLastX_) / std::max(radiusPx_, 1.0f) * kelvinAmount_ * (strokeInvert_ ? -1.0f : 1.0f);
@@ -91,9 +92,11 @@ void App::kelvinTo(float x, float y) {
 bool App::kelvinNextStep(KelvinletStep& step) {
     step = KelvinletStep{};
     step.radius = kelvinRadius_;
-    step.viewDir = camera_.forward();
-    step.axis = -camera_.forward();
+    step.viewDir = partCamera().forward();
+    step.axis = -partCamera().forward();
     step.frontFacesOnly = frontFacesOnly_;
+    step.connectedOnly = uiPrefs_.connectedOnly;
+    step.surfaceDistance = uiPrefs_.surfaceDistance;
     const float share = doc_.sculptor.kelvinletOverBudget() ? 0.5f : 1.0f;
     if (strokeBrush_ == BrushType::KelvinGrab) {
         glm::vec3 delta = kelvinTarget_ - grabLast_;
@@ -139,8 +142,10 @@ bool App::kelvinPump() {
     s.view.canvas = canvasRect();
     s.view.probe = nullptr;
     s.view.radiusProbe = nullptr;
+    s.view.hitProbe = nullptr;
     s.view.settings = dabSettings();
-    s.uploadId = doc_.activeSubtoolInfo().id;
+    s.uploadId = doc_.meshKey(doc_.activePart);
+    renderer_.setPersistentUpload(uiPrefs_.fastUpload);
     renderer_.bindStrokeUpload(s.uploadId, s.upload);
     s.prepare = &displayedMesh() == &doc_.mesh;
     renderer_.setDraftNormals(doc_.sculptor.draftActive() ? s.uploadId : 0);
@@ -156,9 +161,11 @@ void App::kelvinAdvance() {
     }
     KelvinletStep step;
     step.radius = kelvinRadius_;
-    step.viewDir = camera_.forward();
-    step.axis = -camera_.forward();
+    step.viewDir = partCamera().forward();
+    step.axis = -partCamera().forward();
     step.frontFacesOnly = frontFacesOnly_;
+    step.connectedOnly = uiPrefs_.connectedOnly;
+    step.surfaceDistance = uiPrefs_.surfaceDistance;
     static const bool log = std::getenv("SF_KELVIN_LOG") != nullptr;
     const SculptTimings before = doc_.sculptor.timings;
     // Over budget last time (the vertices a move touched): smaller pieces per frame.
@@ -197,6 +204,10 @@ void App::kelvinAdvance() {
 }
 
 void App::kelvinCatchUp() {
+    if (!kelvinMaskHinted_ && doc_.sculptor.kelvinMaskBlocked()) { // (the solver thread may have found it)
+        kelvinMaskHinted_ = true;
+        status_ = "Kelvin brushes leave a masked Micro level alone near the mask: use Move or Standard there";
+    }
     if (asyncStroke_ && kelvinStrokeBrush() && (drag_ == Drag::Stroke || strokeFinishing_)) {
         if (kelvinPump()) {
             redrawIn(0.0);
@@ -262,17 +273,17 @@ void App::drawKelvinletSection() {
     ui::SliderInside("##clonespacing", &k.cloneSpacing, 0.25f, 3.0f, "Clone Spacing %.2f");
     ui::HelpText("Clone Spacing", nullptr,
                  "Detail Clone: the distance between stamps along the stroke, in stamp widths (1 = edge to edge).", help);
-    ImGui::Checkbox("Clone follows stroke", &k.cloneFollowStroke);
+    ImGui::Checkbox(tr("Clone follows stroke"), &k.cloneFollowStroke);
     ui::HelpText("Clone follows stroke", nullptr,
                  "Detail Clone: each stamp's top turns with the stroke (a row of scales or rivets along a curve); off, "
                  "every stamp keeps the screen's up.",
                  help);
     ImGui::Dummy(ImVec2(0, 2.0f * uiScale_));
     ui::ActionButton(*this, "brush.capture_view", ImVec2(ImGui::GetContentRegionAvail().x, 0));
-    hint("KelvinGrab moves like Move with elastic, volume-keeping falloff. KelvinTwist and KelvinScale act where you "
+    hint(tr("KelvinGrab moves like Move with elastic, volume-keeping falloff. KelvinTwist and KelvinScale act where you "
          "press: drag right to turn clockwise or swell, left to turn back or pinch. KelvinSnake pulls tapering horns. "
          "Detail Clone stamps the VDM brush's map along the stroke: capture one from the model with Capture from "
-         "view.");
+         "view."));
 }
 
 void App::registerKelvinletActions() {
@@ -349,12 +360,12 @@ void App::captureMouseUp() {
         }
         // Keep the square where it was drawn: the point on the plane through the hit under the centre.
         glm::vec3 origin, dir;
-        canvasRay(centre.x, centre.y, origin, dir);
-        const glm::vec3 n = camera_.forward();
+        partRay(centre.x, centre.y, origin, dir);
+        const glm::vec3 n = partCamera().forward();
         hit.position = origin + dir * (glm::dot(hit.position - origin, n) / glm::dot(dir, n));
     }
-    const float halfWorld = half * camera_.worldPerPixel(hit.position, canvasHeight());
-    capture_.frame = makeCaptureFrame(hit.position, camera_.forward(), screenUpVector(0.0f), halfWorld, capture_.circle);
+    const float halfWorld = half * partCamera().worldPerPixel(hit.position, canvasHeight());
+    capture_.frame = makeCaptureFrame(hit.position, partCamera().forward(), screenUpVector(0.0f), halfWorld, capture_.circle);
     capture_.haveFrame = true;
     capture_.open = true;
     recapture();
@@ -410,9 +421,9 @@ void App::drawCaptureOverlay() {
 void App::drawCaptureWindow() {
     const float s = uiScale_;
     ImGui::SetNextWindowSize(ImVec2(340.0f * s, 0.0f), ImGuiCond_Appearing);
-    const CanvasRect cr = canvasRect();
+    const CanvasRect cr = wholeCanvasRect();
     ImGui::SetNextWindowPos(ImVec2(cr.x + cr.w - 360.0f * s, cr.y + 60.0f * s), ImGuiCond_Appearing);
-    if (!ImGui::Begin("Capture from view##capture", &capture_.open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::Begin(tr("Capture from view##capture"), &capture_.open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::End();
         return;
     }
@@ -427,12 +438,12 @@ void App::drawCaptureWindow() {
         ImGui::TextDisabled("%s", label);
         ImGui::EndGroup();
     };
-    preview(capture_.alpha.empty() ? ImTextureID(0) : thumbs_.alpha(capture_.alpha), "Height alpha");
+    preview(capture_.alpha.empty() ? ImTextureID(0) : thumbs_.alpha(capture_.alpha), tr("Height alpha"));
     ImGui::SameLine();
-    preview(capture_.vdm ? thumbs_.vdm(capture_.vdm) : ImTextureID(0), "Vector displacement");
+    preview(capture_.vdm ? thumbs_.vdm(capture_.vdm) : ImTextureID(0), tr("Vector displacement"));
     if (!capture_.error.empty()) ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.4f, 1.0f), "%s", capture_.error.c_str());
     else
-        ImGui::TextDisabled("%zu points, height %.3g, reach %.2f radii", capture_.vdmInfo.vertices,
+        ImGui::TextDisabled(tr("%zu points, height %.3g, reach %.2f radii"), capture_.vdmInfo.vertices,
                             capture_.alphaInfo.depthRange, capture_.vdmInfo.maxOffset);
 
     bool again = false;
@@ -460,16 +471,16 @@ void App::drawCaptureWindow() {
     if (ImGui::SliderInt("##capres", &ri, 0, 3, (std::to_string(kRes[ri]) + " px").c_str())) o.resolution = kRes[ri];
     again |= ImGui::IsItemDeactivatedAfterEdit();
     ui::HelpText("Resolution", nullptr, "Pixels a side of the alpha and the map (512 or less suits most details).", help);
-    again |= ImGui::Checkbox("Fit plane", &o.fitPlane);
+    again |= ImGui::Checkbox(tr("Fit plane"), &o.fitPlane);
     ui::HelpText("Fit plane", nullptr,
                  "Height alpha: measure from a plane fitted to the surface (a tilted surface captures level) instead of "
                  "the screen's plane.",
                  help);
     ImGui::SameLine();
-    again |= ImGui::Checkbox("Invert##capture", &o.invert);
+    again |= ImGui::Checkbox(tr("Invert##capture"), &o.invert);
     ui::HelpText("Invert", nullptr, "Height alpha: white = deepest (for carving brushes).", help);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputTextWithHint("##capname", "Name", capture_.name, sizeof capture_.name)) {
+    if (ImGui::InputTextWithHint("##capname", tr("Name"), capture_.name, sizeof capture_.name)) {
         if (!capture_.alpha.empty()) capture_.alpha.name = capture_.name;
     }
     ui::HelpText("Name", nullptr, "What the alpha and the VDM are called in your library (the same name replaces).", help);
@@ -492,7 +503,7 @@ void App::drawCaptureWindow() {
     };
     const float w2 = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
     ImGui::BeginDisabled(!ok);
-    if (ImGui::Button("Use as Alpha##capture", ImVec2(w2, 0))) {
+    if (ImGui::Button(tr("Use as Alpha##capture"), ImVec2(w2, 0))) {
         Args a = args();
         a["fit_plane"] = o.fitPlane;
         a["invert"] = o.invert;
@@ -500,7 +511,7 @@ void App::drawCaptureWindow() {
     }
     ui::HelpText("Use as Alpha", nullptr, "Make the height capture the brush alpha (it shapes every brush's stamp).", help);
     ImGui::SameLine();
-    if (ImGui::Button("Use as VDM##capture", ImVec2(w2, 0))) {
+    if (ImGui::Button(tr("Use as VDM##capture"), ImVec2(w2, 0))) {
         Args a = args();
         a["save"] = false;
         runCommand("capture_vdm", a);
@@ -509,7 +520,7 @@ void App::drawCaptureWindow() {
         paintMode_ = false;
     }
     ui::HelpText("Use as VDM", nullptr, "Make the capture the VDM brush's map and pick the VDM brush (Drag Stamp stamps it).", help);
-    if (ImGui::Button("Detail Clone##capture", ImVec2(w2, 0))) {
+    if (ImGui::Button(tr("Detail Clone##capture"), ImVec2(w2, 0))) {
         Args a = args();
         a["save"] = false;
         runCommand("capture_vdm", a);
@@ -519,8 +530,8 @@ void App::drawCaptureWindow() {
     }
     ui::HelpText("Detail Clone", nullptr, "Paint copies of the captured detail along your strokes, each turned to follow the stroke.", help);
     ImGui::SameLine();
-    if (ImGui::Button("Save to Library##capture", ImVec2(w2, 0))) {
-        // The VDM into the brush library, the alpha into the LightBox's Alphas folder.
+    if (ImGui::Button(tr("Save to Library##capture"), ImVec2(w2, 0))) {
+        // The VDM into the brush library, the alpha into the Library's Alphas folder.
         Args a = args();
         a["save"] = true;
         runCommand("capture_vdm", a);
@@ -541,7 +552,7 @@ void App::drawCaptureWindow() {
                  "picker, Brush > Vector Displacement and the Library's Brush tab), with thumbnails.",
                  help);
     ImGui::EndDisabled();
-    if (ImGui::Button("Capture again##capture", ImVec2(-1, 0))) {
+    if (ImGui::Button(tr("Capture again##capture"), ImVec2(-1, 0))) {
         capture_.armed = true;
         status_ = "Capture: drag a square over the model (Shift: circle)";
     }

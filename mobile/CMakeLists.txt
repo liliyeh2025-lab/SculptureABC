@@ -69,8 +69,17 @@ endif()
 # --- Upstream's sculpting core (sculptforge_core): its definition is read from the root CMakeLists.txt ---
 set(SCULPTFORGE_BUILD_APP OFF) # the upstream sections below: no desktop-app pieces
 include(cmake/UpstreamSections.cmake)
+# Upstream's build helpers its sections call (sculptforge_pch: precompiled headers, off on Windows and the web).
+include(${SCULPTURE_REPO_ROOT}/cmake/BuildSpeed.cmake)
 sculpture_upstream_section("# --- Core library" "# --- Bring-your-own-AI")
 target_compile_definitions(sculptforge_core PUBLIC SCULPTURE_MOBILE=1)
+if(EMSCRIPTEN)
+  # Discord status (a Unix-socket client on its own thread): nothing to talk to in a browser, and Emscripten's
+  # sockets have no getpeereid. Its file is left out of the web build (nothing in the core calls it).
+  get_target_property(sculpture_core_sources sculptforge_core SOURCES)
+  list(FILTER sculpture_core_sources EXCLUDE REGEX "/src/core/DiscordPresence\\.cpp$")
+  set_property(TARGET sculptforge_core PROPERTY SOURCES ${sculpture_core_sources})
+endif()
 if(EMSCRIPTEN AND SCULPTURE_WEB_THREADS)
   # Upstream's loops use up to 16 threads; a tablet has at most 8 cores (src/platform/web_cores.js).
   target_link_options(sculptforge_core INTERFACE --js-library ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/web_cores.js)
@@ -89,8 +98,10 @@ endif()
 if(SCULPTURE_BUILD_TESTS)
   # The brush assistant / HTTP and phone-link libraries the test program links (no WebRTC download).
   set(SCULPTFORGE_WEBRTC OFF)
+  set(SCULPTFORGE_BUILD_TESTS ON) # (before the sections: the app-shared library is defined only for app or test builds)
   sculpture_upstream_section("# --- Bring-your-own-AI" "# --- Headless command-line tool")
-  set(SCULPTFORGE_BUILD_TESTS ON)
+  # The MCP and app-shared libraries the tests link (the command-line program the section also defines is not built).
+  sculpture_upstream_section("# --- Headless command-line tool" "# --- Desktop application")
   if(EMSCRIPTEN)
     set(SCULPTURE_TEST_DATA_DIR /repo/tests/data)
   endif()
@@ -99,21 +110,27 @@ if(SCULPTURE_BUILD_TESTS)
   # cut are not ours to run.
   sculpture_upstream_section("# --- Tests ---" "  # Tests that launch our programs from Python" "endif()")
   if(EMSCRIPTEN)
+    # Left out: Discord status (not in the web core, above), and tests of the desktop app's key shortcuts, portable
+    # data folder and window visibility (their app-layer code is outside their #ifdef in upstream's files).
+    get_target_property(sculpture_test_sources sculptforge_tests SOURCES)
+    list(FILTER sculpture_test_sources EXCLUDE REGEX "/tests/test_(discord_presence|actions|portable_data|window_visibility|ai_link)\\.cpp$")
+    set_property(TARGET sculptforge_tests PROPERTY SOURCES ${sculpture_test_sources})
     # Node.js: the repository is mounted at /repo (tools/node-mount.js) so the tests find tests/data.
     target_link_options(sculptforge_tests PRIVATE
-      -sENVIRONMENT=node -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sEXIT_RUNTIME=1
+      -sENVIRONMENT=node -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=64MB -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sEXIT_RUNTIME=1
       -lnodefs.js --pre-js ${CMAKE_CURRENT_SOURCE_DIR}/tools/node-mount.js)
     set_property(TARGET sculptforge_tests APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/node-mount.js)
   endif()
 endif()
 
 # --- Upstream's renderer (src/render): every source file there, as it is (no list copied: a file upstream adds is
-# picked up at the next configure). It reaches GL only through render/GL.h's function table, which
-# src/render/GLCompat.cpp fills with GLES 3.0 / WebGL2 stand-ins where desktop GL 3.3 has more.
+# picked up at the next configure). It reaches GL only through render/GL.h's function table, built for OpenGL ES
+# (SF_GLES) and run in upstream's own ES 3.0 tier (src/render/GLCompat.cpp).
 file(GLOB SCULPTURE_UPSTREAM_RENDER CONFIGURE_DEPENDS ${SCULPTURE_REPO_ROOT}/src/render/*.cpp)
 add_library(sculpture_render STATIC ${SCULPTURE_UPSTREAM_RENDER} src/render/GLCompat.cpp)
 target_include_directories(sculpture_render PUBLIC ${SCULPTURE_REPO_ROOT}/src ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(sculpture_render PUBLIC sculptforge_core SDL3::SDL3-static glm::glm)
+target_compile_definitions(sculpture_render PUBLIC SF_GLES=1)
 if(EMSCRIPTEN)
   target_compile_options(sculpture_render PRIVATE -msimd128)
 endif()
@@ -144,6 +161,7 @@ if(EMSCRIPTEN)
     -sMIN_WEBGL_VERSION=2
     -sMAX_WEBGL_VERSION=2
     -sGL_ENABLE_GET_PROC_ADDRESS=1
+    -sFULL_ES3=1 # glMapBufferRange (write-only, emulated): upstream's micro-level uploads
     -sALLOW_MEMORY_GROWTH=1
     -sMAXIMUM_MEMORY=4GB
     -sENVIRONMENT=$<IF:$<BOOL:${SCULPTURE_WEB_THREADS}>,web$<COMMA>worker,web>

@@ -4,7 +4,7 @@
 #include "MobileGL.h"
 
 #include "core/Mesh.h"
-#include "render/Renderer.h" // sf::polygroupColor
+#include "render/Renderer.h" // sf::facegroupColor
 
 #include <SDL3/SDL_log.h>
 #include <glm/gtc/type_ptr.hpp>
@@ -65,7 +65,7 @@ bool GroupOverlay::build(const sf::Mesh& mesh) {
     extraSource_.clear();
     for (uint32_t t = 0; t < nt; ++t) {
         if (mesh.triangleHidden(t)) continue;
-        const uint32_t g = mesh.polygroupAt(t);
+        const uint32_t g = mesh.facegroupAt(t);
         const glm::uvec3& tri = mesh.triangles[t];
         const uint32_t c[3] = {tri.x, tri.y, tri.z};
         int k = -1;
@@ -87,7 +87,7 @@ bool GroupOverlay::build(const sf::Mesh& mesh) {
     uint32_t lastGroup = kUnowned, lastColor = 0;
     const auto colorOf = [&](uint32_t g) {
         if (g != lastGroup) {
-            const glm::vec3 c = glm::pow(glm::clamp(sf::polygroupColor(g), 0.0f, 1.0f), glm::vec3(1.0f / 2.2f));
+            const glm::vec3 c = glm::pow(glm::clamp(sf::facegroupColor(g), 0.0f, 1.0f), glm::vec3(1.0f / 2.2f));
             lastGroup = g;
             lastColor = uint32_t(std::lround(c.x * 255.0f)) | uint32_t(std::lround(c.y * 255.0f)) << 8 |
                         uint32_t(std::lround(c.z * 255.0f)) << 16 | 0xFF000000u;

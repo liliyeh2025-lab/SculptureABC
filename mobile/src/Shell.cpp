@@ -9,8 +9,8 @@
 
 #include "core/BrushAlpha.h"
 #include "core/EnvironmentMath.h"
-#include "core/Matcap.h"
-#include "core/Polypaint.h"
+#include "core/LitSphere.h"
+#include "core/VertexPaint.h"
 #include "core/Precision.h"
 #include "core/Sculpt.h"
 #include "render/GL.h"
@@ -331,7 +331,7 @@ void Shell::draw(ShellContext& c) {
     if (c.view.notice == "picked") c.notify(T("Picked the colour."));
     if (c.view.notice == "nolayer") c.notify(T("Erase Layer works on a sculpt layer: pick one in the Layers panel."));
     c.view.notice.clear();
-    c.view.settings.showPolygroups = showGroups_ || c.view.toolDef().group == ToolGroup::Hide;
+    c.view.settings.showFaceGroups = showGroups_ || c.view.toolDef().group == ToolGroup::Hide;
     topBar(c);
     leftBar(c);
     rightBar(c);
@@ -726,8 +726,8 @@ void Shell::settingsPanel(ShellContext& c) {
                        T("Turns off by itself once a pen is used: the pen sculpts, fingers turn, slide and zoom the view."));
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
-    bool matcap = v.settings.matcap >= 0;
-    if (ImGui::Checkbox(T("Clay shading (MatCap)"), &matcap)) v.settings.matcap = matcap ? sf::defaultMatcap() : -1;
+    bool matcap = v.settings.litsphere >= 0;
+    if (ImGui::Checkbox(T("Clay shading (MatCap)"), &matcap)) v.settings.litsphere = matcap ? sf::defaultLitSphere() : -1;
     ImGui::Checkbox(T("Show performance"), &showStats);
 
     ImGui::Separator();
@@ -1143,7 +1143,7 @@ void Shell::renameBox(ShellContext& c) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.erase(text.begin());
     if (ok && !text.empty()) {
         if (renameKind_ == 1) c.view.renameLayer(renameIndex_, text);
-        else if (!c.view.runCommand("subtool_rename", {{"to", text}, {"index", double(renameIndex_)}})) c.notify(T("That didn't work on this Part."));
+        else if (!c.view.runCommand("part_rename", {{"to", text}, {"index", double(renameIndex_)}})) c.notify(T("That didn't work on this Part."));
     }
     renameKind_ = 0;
 }
@@ -1432,7 +1432,7 @@ void Shell::partsPanel(ShellContext& c) {
         ImGui::PushID(i);
         const float rowH = 46.0f, eyeW = 46.0f;
         if (tile("eye", p.visible ? ICON_LC_EYE : ICON_LC_EYE_OFF, "", eyeW, rowH, false, !p.active))
-            run("subtool_visibility", {{"index", double(i)}});
+            run("part_visibility", {{"index", double(i)}});
         ImGui::SameLine();
         const bool pressed = ImGui::InvisibleButton("##row", ImVec2(w - eyeW - spacing, rowH));
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
@@ -1448,7 +1448,7 @@ void Shell::partsPanel(ShellContext& c) {
                     p.name.c_str(), nullptr, 0.0f, &clip);
         dl->AddText(small_, smallSize, ImVec2(b.x - countW - 10.0f, a.y + (rowH - smallSize) * 0.5f), p.active ? IM_COL32_WHITE : kDim,
                     count.c_str());
-        if (pressed && !p.active) run("subtool_select", {{"index", double(i)}});
+        if (pressed && !p.active) run("part_select", {{"index", double(i)}});
         ImGui::PopID();
     }
 
@@ -1464,7 +1464,7 @@ void Shell::partsPanel(ShellContext& c) {
                                    {"cylinder", ICON_LC_CYLINDER, "Cylinder"}, {"torus", ICON_LC_TORUS, "Torus"}};
     for (int i = 0; i < 4; ++i) {
         if (i) ImGui::SameLine();
-        if (tile(shapes[i].type, shapes[i].icon, T(shapes[i].label), quarter, kBrushH)) run("subtool_append", {{"type", std::string(shapes[i].type)}});
+        if (tile(shapes[i].type, shapes[i].icon, T(shapes[i].label), quarter, kBrushH)) run("part_append", {{"type", std::string(shapes[i].type)}});
     }
 
     // What to do with the active Part.
@@ -1495,16 +1495,16 @@ void Shell::partsPanel(ShellContext& c) {
         const Op ops[] = {
             {ICON_LC_MOVE_3D, "Gizmo", "", true, false, {}},
             {ICON_LC_PENCIL, "Rename", "", true, false, {}},
-            {ICON_LC_COPY, "Duplicate", "subtool_duplicate", true, false, {}},
-            {ICON_LC_ARROW_UP, "Move up", "subtool_move", active > 0, false, {{"direction", std::string("up")}}},
-            {ICON_LC_ARROW_DOWN, "Move down", "subtool_move", active < n - 1, false, {{"direction", std::string("down")}}},
-            {ICON_LC_MERGE, "Merge down", "subtool_merge_down", active < n - 1, false, {}},
-            {ICON_LC_COMBINE, "Merge visible", "subtool_merge_visible", shown > 1, false, {}},
-            {ICON_LC_SCAN_EYE, "Show only this", "subtool_solo", n > 1, false, {}},
-            {ICON_LC_EYE, "Show all", "subtool_show_all", shown < n, false, {}},
-            {ICON_LC_SPLIT, "Split by groups", "subtool_split_groups", v.hasGroups(), true, {}},
-            {ICON_LC_UNGROUP, "Split into pieces", "subtool_split_parts", true, true, {}},
-            {ICON_LC_TRASH_2, "Delete", "subtool_delete", n > 1, true, {}},
+            {ICON_LC_COPY, "Duplicate", "part_duplicate", true, false, {}},
+            {ICON_LC_ARROW_UP, "Move up", "part_move", active > 0, false, {{"direction", std::string("up")}}},
+            {ICON_LC_ARROW_DOWN, "Move down", "part_move", active < n - 1, false, {{"direction", std::string("down")}}},
+            {ICON_LC_MERGE, "Merge down", "part_merge_down", active < n - 1, false, {}},
+            {ICON_LC_COMBINE, "Merge visible", "part_merge_visible", shown > 1, false, {}},
+            {ICON_LC_SCAN_EYE, "Show only this", "part_solo", n > 1, false, {}},
+            {ICON_LC_EYE, "Show all", "part_show_all", shown < n, false, {}},
+            {ICON_LC_SPLIT, "Split by groups", "part_split_groups", v.hasGroups(), true, {}},
+            {ICON_LC_UNGROUP, "Split into pieces", "part_split_parts", true, true, {}},
+            {ICON_LC_TRASH_2, "Delete", "part_delete", n > 1, true, {}},
         };
         for (size_t i = 0; i < std::size(ops); ++i) {
             if (i % 2) ImGui::SameLine();
@@ -1756,32 +1756,32 @@ void Shell::materialPanel(ShellContext& c) {
     // Two ways to shade: a MatCap (a picture of a lit ball) or realistic light from an environment.
     if (wideButton("matcapmode", ICON_LC_CIRCLE, T("MatCap"), half, h, !r.pbr())) {
         r.shading = sf::RenderSettings::Shading::LitSphere;
-        if (r.matcap < 0) r.matcap = sf::defaultMatcap();
+        if (r.litsphere < 0) r.litsphere = sf::defaultLitSphere();
     }
     ImGui::SameLine();
     if (wideButton("pbrmode", ICON_LC_SUN, T("Realistic"), half, h, r.pbr())) r.shading = sf::RenderSettings::Shading::Pbr;
 
     if (!r.pbr()) {
         // The MatCaps as pictures, four to a row.
-        const int perRow = 4, count = sf::matcapCount();
+        const int perRow = 4, count = sf::litsphereCount();
         const float tw = (w - float(perRow - 1) * spacing) / float(perRow), smallSize = small_->FontSize / density_;
         int shown = 0;
         for (int k = 0; k < count; ++k) {
-            const int m = sf::matcapInListOrder(k);
-            if (m < 0 || !sf::isMatcapListed(m)) continue;
+            const int m = sf::litsphereInListOrder(k);
+            if (m < 0 || !sf::isLitSphereListed(m)) continue;
             if (shown++ % perRow) ImGui::SameLine();
             ImGui::PushID(m);
             const bool pressed = ImGui::InvisibleButton("##matcap", ImVec2(tw, tw + 22.0f));
             const ImVec2 a = ImGui::GetItemRectMin();
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 p0(a.x + 4.0f, a.y + 2.0f), p1(a.x + tw - 4.0f, a.y + tw - 6.0f);
-            if (const unsigned tex = v.matcapTexture(m)) // (rows bottom-up: flip)
+            if (const unsigned tex = v.litsphereTexture(m)) // (rows bottom-up: flip)
                 dl->AddImageRounded(ImTextureID(tex), p0, p1, ImVec2(0, 1), ImVec2(1, 0), IM_COL32_WHITE, (p1.x - p0.x) * 0.5f);
-            if (r.matcap == m) dl->AddCircle(ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f), (p1.x - p0.x) * 0.5f + 2.0f, kAccent, 48, 3.0f);
-            const char* name = T(sf::matcapName(m));
+            if (r.litsphere == m) dl->AddCircle(ImVec2((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f), (p1.x - p0.x) * 0.5f + 2.0f, kAccent, 48, 3.0f);
+            const char* name = T(sf::litsphereName(m));
             const float nw = small_->CalcTextSizeA(smallSize, FLT_MAX, 0.0f, name).x;
-            dl->AddText(small_, smallSize, ImVec2(a.x + std::max((tw - nw) * 0.5f, 0.0f), a.y + tw - 2.0f), r.matcap == m ? kText : kDim, name);
-            if (pressed) r.matcap = m;
+            dl->AddText(small_, smallSize, ImVec2(a.x + std::max((tw - nw) * 0.5f, 0.0f), a.y + tw - 2.0f), r.litsphere == m ? kText : kDim, name);
+            if (pressed) r.litsphere = m;
             ImGui::PopID();
         }
         dimText(T("A MatCap is a picture of a lit ball: quick, and good for checking forms. The paint colours show through."));

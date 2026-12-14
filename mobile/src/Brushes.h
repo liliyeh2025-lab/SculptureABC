@@ -67,7 +67,7 @@ struct ToolDef {
     Shape shape = Shape::Mask;        // Lasso / Rect tools
     const char* invertName = nullptr; // what the Invert button is called with this tool (null: Invert, or Erase for Mask)
     bool layerEraser = false;         // Erase Layer: dabs take the active sculpt layer's offsets back out
-    bool paint = false;               // Paint: dabs blend the paint colour into the vertices (core/Polypaint.h)
+    bool paint = false;               // Paint: dabs blend the paint colour into the vertices (core/VertexPaint.h)
 };
 
 extern const std::vector<ToolDef>& toolDefs();

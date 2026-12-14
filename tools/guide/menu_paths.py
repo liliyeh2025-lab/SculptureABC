@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SculptForge - open source digital sculpting
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Rewrite ZBrush-style palette paths in the guide to the SculptForge layout's task menus.
+"""Rewrite Classic-layout palette paths in the guide to the SculptForge layout's task menus.
 
 "Preferences > Input" becomes "Edit > Preferences > Input", "Material > Load Lit Sphere..." becomes
 "Render > Materials > Load Lit Sphere...", and so on (src/app/Palettes.cpp, taskMenus). Tool paths stay: the Tool
@@ -36,7 +36,7 @@ MENUS = {
 SKIP = {"whats-new.md"}
 
 # "Preferences > X" anywhere (bold, tables, plain text), but not when already behind a menu ("Edit > Preferences"),
-# the new Render menu, Blender's own "Preferences > Add-ons", or ZBrush's "Preferences > Mem".
+# the new Render menu, Blender's own "Preferences > Add-ons", or the classic "Preferences > Mem".
 NAMES = "|".join(n + "(?! > (?:Materials|Gaussian Splats))" if n == "Render" else n for n in MENUS)  # new Render menu
 PATH = re.compile(r"(?<!> )\b(" + NAMES + r") > (?=[A-Z0-9+])(?!Add-ons|Mem\b)")
 # "the Color palette", "**Brush palette**": the menu (and section) that holds it.
@@ -55,7 +55,7 @@ BOLD_NAME = re.compile(r"\*\*(" + "|".join(MENUS) + r")\*\* palette\b")  # "the 
 
 def convert(text: str) -> str:
     out = []
-    zbrush_note = generated = False
+    classic_note = generated = False
     for line in text.split("\n"):
         # Tables generated from the app (update_shortcuts.py) quote its own help text; the app owns those words.
         if line.startswith("<!-- BEGIN GENERATED"):
@@ -65,14 +65,14 @@ def convert(text: str) -> str:
         if generated:
             out.append(line)
             continue
-        # "> **ZBrush-style layout:** ..." notes name the palettes of that layout on purpose.
-        zbrush_note = line.startswith("> **ZBrush-style layout") or (zbrush_note and line.startswith(">"))
-        if zbrush_note:
+        # "> **Classic layout:** ..." notes name the palettes of that layout on purpose.
+        classic_note = line.startswith("> **Classic layout") or (classic_note and line.startswith(">"))
+        if classic_note:
             out.append(line)
             continue
         line = BOLD_NAME.sub(r"\1 palette", line)
         if line.startswith("| ") and line.count("|") > 2:
-            # Tables: leave the first cell (other apps' names in the glossary and the ZBrush chapter).
+            # Tables: leave the first cell (other apps' names in the glossary and the classic chapter).
             first, rest = line[2:].split("|", 1)
             line = "| " + first + "|" + PHRASE.sub(phrase, PATH.sub(lambda m: MENUS[m.group(1)] + " > ", rest))
         elif line.startswith("!["):
@@ -104,7 +104,7 @@ def main() -> int:
         else:
             md.write_text(new, encoding="latin-1")
     if args.check and stale:
-        print(f"{stale} line(s) use ZBrush-style palette paths; run tools/guide/menu_paths.py", file=sys.stderr)
+        print(f"{stale} line(s) use Classic-layout palette paths; run tools/guide/menu_paths.py", file=sys.stderr)
         return 1
     return 0
 

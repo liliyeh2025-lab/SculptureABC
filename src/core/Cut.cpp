@@ -15,6 +15,7 @@
 // again, a bit more, whenever a test lands too close to call).
 #include "core/Cut.h"
 
+#include "core/Arrangement.h"
 #include "core/Commands.h"
 #include "core/Masking.h"
 #include "core/PaintLayer.h"
@@ -50,6 +51,8 @@ const char* cutModeName(CutMode m) {
     case CutMode::Away: return "away";
     case CutMode::In: return "in";
     case CutMode::Add: return "add";
+    case CutMode::Clip: return "clip";
+    case CutMode::Split: return "split";
     }
     return "away";
 }
@@ -68,7 +71,7 @@ bool parseCutShape(const std::string& name, CutShape& out) {
 }
 
 bool parseCutMode(const std::string& name, CutMode& out) {
-    for (CutMode m : {CutMode::Away, CutMode::In, CutMode::Add})
+    for (CutMode m : {CutMode::Away, CutMode::In, CutMode::Add, CutMode::Clip, CutMode::Split})
         if (name == cutModeName(m)) {
             out = m;
             return true;
@@ -82,8 +85,7 @@ using glm::dvec2;
 using glm::dvec3;
 using glm::dvec4;
 
-double cross2(dvec2 a, dvec2 b) { return a.x * b.y - a.y * b.x; }
-double orient2(dvec2 a, dvec2 b, dvec2 c) { return cross2(b - a, c - a); }
+using namespace arrange;
 
 double signedArea(const std::vector<dvec2>& p) {
     double a = 0.0;
@@ -167,194 +169,9 @@ struct Poly2 {
     }
 };
 
-// --- Planar regions: a polygon split by segments, holes bridged to it --------------------------------------
-
-struct PEdge {
-    uint32_t a, b;
-    int32_t tag; // what made the edge (the other surface), -1 = the polygon's own outline or a bridge
-};
-
-struct PRegion {
-    std::vector<uint32_t> cycle; // counter-clockwise, interior on the left
-    std::vector<int32_t> tags;   // tag of edge cycle[i] -> cycle[i + 1]
-};
-
-bool planarRegions(const std::vector<dvec2>& p, std::vector<PEdge> edges, std::vector<PRegion>& out) {
-    out.clear();
-    const uint32_t n = uint32_t(p.size());
-    // Drop repeats (keeping a tagged copy) and loops.
-    {
-        std::unordered_map<uint64_t, size_t> seen;
-        std::vector<PEdge> unique;
-        for (const PEdge& e : edges) {
-            if (e.a == e.b) continue;
-            const uint64_t key = (uint64_t(std::min(e.a, e.b)) << 32) | std::max(e.a, e.b);
-            auto [it, fresh] = seen.emplace(key, unique.size());
-            if (fresh) unique.push_back(e);
-            else if (unique[it->second].tag < 0) unique[it->second].tag = e.tag;
-        }
-        edges.swap(unique);
-    }
-    // Connected pieces; every piece but the outline's (vertex 0) is a hole to bridge.
-    std::vector<uint32_t> parent(n);
-    std::iota(parent.begin(), parent.end(), 0u);
-    auto find = [&](uint32_t x) {
-        while (parent[x] != x) x = parent[x] = parent[parent[x]];
-        return x;
-    };
-    for (const PEdge& e : edges) parent[find(e.a)] = find(e.b);
-    std::vector<uint8_t> hasEdge(n, 0);
-    for (const PEdge& e : edges) hasEdge[e.a] = hasEdge[e.b] = 1;
-    const uint32_t outer = find(0);
-    std::unordered_map<uint32_t, uint32_t> leftmost; // piece -> its leftmost vertex
-    for (uint32_t v = 0; v < n; ++v) {
-        if (!hasEdge[v] || find(v) == outer) continue;
-        auto [it, fresh] = leftmost.emplace(find(v), v);
-        if (!fresh && (p[v].x < p[it->second].x || (p[v].x == p[it->second].x && p[v].y < p[it->second].y))) it->second = v;
-    }
-    std::vector<uint32_t> holes;
-    for (auto& [piece, v] : leftmost) holes.push_back(v);
-    std::sort(holes.begin(), holes.end(), [&](uint32_t a, uint32_t b) { return p[a].x < p[b].x; });
-    std::vector<uint8_t> joined(n, 0);
-    for (uint32_t v = 0; v < n; ++v) joined[v] = hasEdge[v] && find(v) == outer;
-    for (uint32_t h : holes) {
-        // Ray to the left: the nearest joined edge it hits, then the vertex there that h sees (as earcut does).
-        const dvec2 hp = p[h];
-        double bestX = -1e300;
-        int best = -1;
-        for (size_t i = 0; i < edges.size(); ++i) {
-            const PEdge& e = edges[i];
-            if (!joined[e.a]) continue;
-            const dvec2 a = p[e.a], b = p[e.b];
-            if ((a.y > hp.y) == (b.y > hp.y)) continue;
-            const double x = a.x + (hp.y - a.y) / (b.y - a.y) * (b.x - a.x);
-            if (x <= hp.x && x > bestX) {
-                bestX = x;
-                best = int(i);
-            }
-        }
-        if (best < 0) return false;
-        uint32_t m = p[edges[best].a].x < p[edges[best].b].x ? edges[best].a : edges[best].b;
-        const dvec2 q(bestX, hp.y), mp = p[m];
-        double bestTan = 1e300;
-        for (uint32_t v = 0; v < n; ++v) {
-            if (!joined[v] || v == m) continue;
-            const dvec2 vp = p[v];
-            if (vp.x < mp.x || vp.x > hp.x) continue;
-            const double o1 = orient2(hp, q, vp), o2 = orient2(q, mp, vp), o3 = orient2(mp, hp, vp);
-            const bool inside = (o1 >= 0 && o2 >= 0 && o3 >= 0) || (o1 <= 0 && o2 <= 0 && o3 <= 0);
-            if (!inside) continue;
-            const double tan = std::abs(hp.y - vp.y) / std::max(hp.x - vp.x, 1e-300);
-            if (tan < bestTan || (tan == bestTan && vp.x > p[m].x)) {
-                bestTan = tan;
-                m = v;
-            }
-        }
-        edges.push_back({h, m, -1});
-        const uint32_t piece = find(h);
-        for (uint32_t v = 0; v < n; ++v)
-            if (hasEdge[v] && find(v) == piece) joined[v] = 1;
-    }
-    // Half-edges, sorted by angle around each vertex; walking "next clockwise from the twin" traces each region
-    // counter-clockwise.
-    struct Half {
-        uint32_t to;
-        int32_t tag;
-        double angle;
-    };
-    std::vector<std::vector<Half>> around(n);
-    for (const PEdge& e : edges) {
-        around[e.a].push_back({e.b, e.tag, std::atan2(p[e.b].y - p[e.a].y, p[e.b].x - p[e.a].x)});
-        around[e.b].push_back({e.a, e.tag, std::atan2(p[e.a].y - p[e.b].y, p[e.a].x - p[e.b].x)});
-    }
-    for (auto& list : around) std::sort(list.begin(), list.end(), [](const Half& a, const Half& b) { return a.angle < b.angle; });
-    std::vector<std::vector<uint8_t>> used(n);
-    for (uint32_t v = 0; v < n; ++v) used[v].assign(around[v].size(), 0);
-    auto indexOf = [&](uint32_t from, uint32_t to) {
-        for (size_t i = 0; i < around[from].size(); ++i)
-            if (around[from][i].to == to) return i;
-        return size_t(0);
-    };
-    for (uint32_t v0 = 0; v0 < n; ++v0)
-        for (size_t i0 = 0; i0 < around[v0].size(); ++i0) {
-            if (used[v0][i0]) continue;
-            PRegion r;
-            uint32_t v = v0;
-            size_t i = i0;
-            for (size_t guard = 0; guard < 4 * edges.size() + 8 && !used[v][i]; ++guard) {
-                used[v][i] = 1;
-                const Half& h = around[v][i];
-                r.cycle.push_back(v);
-                r.tags.push_back(h.tag);
-                const uint32_t w = h.to;
-                const size_t twin = indexOf(w, v), deg = around[w].size();
-                i = (twin + deg - 1) % deg;
-                v = w;
-            }
-            double area = 0.0;
-            for (size_t k = 0; k < r.cycle.size(); ++k) area += cross2(p[r.cycle[k]], p[r.cycle[(k + 1) % r.cycle.size()]]);
-            if (area > 0 && r.cycle.size() >= 3) out.push_back(std::move(r));
-        }
-    return true;
-}
-
-// Ear clipping of a (weakly) simple counter-clockwise cycle. Never adds vertices, so the outline's edges are
-// exactly the triangles' boundary even where the geometry is near-degenerate.
-void earClip(const std::vector<dvec2>& p, const std::vector<uint32_t>& cyc, std::vector<std::array<uint32_t, 3>>& out) {
-    const size_t n = cyc.size();
-    if (n < 3) return;
-    std::vector<size_t> prev(n), next(n);
-    for (size_t i = 0; i < n; ++i) {
-        prev[i] = (i + n - 1) % n;
-        next[i] = (i + 1) % n;
-    }
-    auto pt = [&](size_t i) { return p[cyc[i]]; };
-    auto isEar = [&](size_t b) {
-        const size_t a = prev[b], c = next[b];
-        const dvec2 pa = pt(a), pb = pt(b), pc = pt(c);
-        if (orient2(pa, pb, pc) <= 0) return false;
-        for (size_t j = next[c]; j != a; j = next[j]) {
-            const uint32_t id = cyc[j];
-            if (id == cyc[a] || id == cyc[b] || id == cyc[c]) continue;
-            const dvec2 q = pt(j);
-            if (orient2(pt(prev[j]), q, pt(next[j])) > 0) continue; // only reflex vertices can block an ear
-            if (orient2(pa, pb, q) >= 0 && orient2(pb, pc, q) >= 0 && orient2(pc, pa, q) >= 0) return false;
-        }
-        return true;
-    };
-    size_t count = n, i = 0, stall = 0;
-    while (count > 3) {
-        if (isEar(i) || stall > count) {
-            if (stall > count) { // nothing clean left (near-degenerate): clip the most convex corner
-                size_t bestI = i;
-                double best = -1e300;
-                size_t j = i;
-                for (size_t k = 0; k < count; ++k, j = next[j]) {
-                    const double o = orient2(pt(prev[j]), pt(j), pt(next[j]));
-                    if (o > best) {
-                        best = o;
-                        bestI = j;
-                    }
-                }
-                i = bestI;
-            }
-            out.push_back({cyc[prev[i]], cyc[i], cyc[next[i]]});
-            next[prev[i]] = next[i];
-            prev[next[i]] = prev[i];
-            i = prev[i];
-            --count;
-            stall = 0;
-        } else {
-            i = next[i];
-            ++stall;
-        }
-    }
-    out.push_back({cyc[prev[i]], cyc[i], cyc[next[i]]});
-}
-
 // --- The boolean -------------------------------------------------------------------------------------------
 
-enum : uint8_t { kVertex, kA, kB, kCorner };
+enum : uint8_t { kVertex, kA, kB, kCorner, kInside }; // kInside: a point added inside a prism face
 
 struct Pt {
     dvec3 ndc{0.0};
@@ -383,7 +200,7 @@ struct Cutter {
     double s = 1.0; // orientation of the world -> NDC map
     std::vector<dvec2> r;
     double z0 = 0.0, z1 = 0.0;
-    bool unionMode = false, caps = true;
+    bool unionMode = false, caps = true, splitMode = false; // splitMode: keep every piece, flag the ones inside
 
     // State.
     uint32_t nv = 0, n = 0;
@@ -395,6 +212,9 @@ struct Cutter {
     std::vector<std::vector<Seg>> faceSegs;
     bool degenerate = false;
     double eps = 1e-12, baryEps = 1e-11;
+    double spacing = 0.0; // world: the points added inside prism faces (the cut mesh edges' median length)
+    double maxInside = 4096.0; // per region: the mesh's triangles / 400, 2048 at least
+    const std::vector<uint8_t>* plainWalls = nullptr; // walls that get no points inside (cutMesh)
     // Wall grid.
     int G = 1;
     dvec2 glo{0.0}, ghi{0.0};
@@ -404,6 +224,7 @@ struct Cutter {
     // Output: triangles as global ids, with the mesh triangle they came from (-1 = prism).
     std::vector<std::array<uint32_t, 3>> outTris;
     std::vector<int64_t> outParent;
+    std::vector<uint8_t> outInside; // splitMode: per output triangle, it lies inside the shape
     std::vector<uint8_t> splitParent; // per mesh triangle: it was cut
     size_t removedTriangles = 0, prismTriangles = 0;
 
@@ -448,6 +269,162 @@ struct Cutter {
     uint32_t addPoint(const Pt& p) {
         pts.push_back(p);
         return nv + uint32_t(pts.size() - 1);
+    }
+    dvec3 worldOf(uint32_t g) const { return g < nv ? dvec3(mesh.positions[g]) : unproject(pts[g - nv].ndc); }
+
+    // A region's ear-clipped triangles made better (RegionTris). Prism face f >= 0 also gets points inside: a
+    // lattice `spacing` apart (the mesh's edge length; maxInside points at most), then, where a short outline side still
+    // leaves a needle, a point off that side's centre (Ungor's off-centres), so the triangles grow from the outline's
+    // size to the lattice's instead of fanning out from it.
+    void refine(int64_t f, std::vector<uint32_t>& ids, std::vector<dvec2>& p2, const std::vector<uint32_t>& cycle,
+                std::vector<std::array<uint32_t, 3>>& tris) {
+        if (tris.size() < 2 && (f < 0 || spacing <= 0)) return;
+        std::vector<dvec3> w(ids.size());
+        for (uint32_t k : cycle) w[k] = worldOf(ids[k]);
+        if (f < 0 || spacing <= 0 || (f < n && plainWalls && size_t(f) < plainWalls->size() && (*plainWalls)[size_t(f)])) {
+            RegionTris rt(p2, w, tris, cycle);
+            rt.improve();
+            return;
+        }
+        dvec3 nw(0.0);
+        for (const auto& t : tris) nw += glm::cross(w[t[1]] - w[t[0]], w[t[2]] - w[t[0]]);
+        const double area = 0.5 * glm::length(nw);
+        if (!(area > 0)) return;
+        // A frame of the face's plane in world space (angles there are the world's).
+        const dvec3 o = w[cycle[0]], nrm = nw / (2.0 * area);
+        const dvec3 u = glm::normalize(std::abs(nrm.x) < 0.6 ? glm::cross(nrm, dvec3(1, 0, 0)) : glm::cross(nrm, dvec3(0, 1, 0)));
+        const dvec3 v = glm::cross(nrm, u);
+        auto toQ = [&](const dvec3& x) { return dvec2(glm::dot(x - o, u), glm::dot(x - o, v)); };
+        dvec2 lo(1e300), hi(-1e300);
+        std::vector<dvec2> q(ids.size());
+        for (uint32_t k : cycle) {
+            q[k] = toQ(w[k]);
+            lo = glm::min(lo, q[k]);
+            hi = glm::max(hi, q[k]);
+        }
+        RegionTris rt(p2, w, tris, cycle, &q);
+        rt.improve();
+        double h = spacing;
+        constexpr double kRow = 0.8660254037844386; // an equilateral lattice: rows sqrt(3)/2 apart
+        if (area / (kRow * h * h) > maxInside) h = std::sqrt(area / (kRow * maxInside));
+        // The outline in buckets h wide, for the distance from it.
+        double cell = h;
+        while ((hi.x - lo.x) / cell * (hi.y - lo.y) / cell > double(1 << 22)) cell *= 2.0;
+        const int gx = int((hi.x - lo.x) / cell) + 1, gy = int((hi.y - lo.y) / cell) + 1;
+        std::vector<std::vector<uint32_t>> bucket(size_t(gx) * gy);
+        auto cx = [&](double x) { return std::clamp(int((x - lo.x) / cell), 0, gx - 1); };
+        auto cy = [&](double y) { return std::clamp(int((y - lo.y) / cell), 0, gy - 1); };
+        for (uint32_t k = 0; k < cycle.size(); ++k) {
+            const dvec2 a = q[cycle[k]], b = q[cycle[(k + 1) % cycle.size()]];
+            for (int y = cy(std::min(a.y, b.y) - cell); y <= cy(std::max(a.y, b.y) + cell); ++y)
+                for (int x = cx(std::min(a.x, b.x) - cell); x <= cx(std::max(a.x, b.x) + cell); ++x)
+                    bucket[size_t(y) * gx + x].push_back(k);
+        }
+        auto nearOutline = [&](const dvec2& x, double gap) { // (gap < cell)
+            for (uint32_t k : bucket[size_t(cy(x.y)) * gx + cx(x.x)]) {
+                const dvec2 a = q[cycle[k]], ab = q[cycle[(k + 1) % cycle.size()]] - a;
+                const double t = std::clamp(glm::dot(x - a, ab) / std::max(glm::dot(ab, ab), 1e-300), 0.0, 1.0);
+                if (glm::length(x - (a + ab * t)) < gap) return true;
+            }
+            return false;
+        };
+        int scans = 0;
+        // Adds the point at x (plane frame), found by walking from triangle `from`: its triangle, or -1.
+        auto place = [&](const dvec2& x, int32_t from, double clear) -> int32_t {
+            const dvec3 X = o + u * x.x + v * x.y;
+            const dvec4 c = vp * dvec4(X, 1.0);
+            if (c.w <= 1e-12) return -1;
+            Pt pt;
+            pt.kind = kInside;
+            pt.ndc = dvec3(c) / c.w;
+            const dvec2 xp = face2d(uint32_t(f), pt.ndc);
+            const int32_t at = rt.locate(xp, from, scans < 32);
+            if (at < 0) {
+                ++scans;
+                return -1;
+            }
+            for (uint32_t k : tris[at])
+                if (glm::length(q[k] - x) < clear) return -1;
+            const uint32_t local = uint32_t(ids.size());
+            p2.push_back(xp);
+            w.push_back(X);
+            q.push_back(x);
+            if (!rt.insert(at, local)) {
+                p2.pop_back();
+                w.pop_back();
+                q.pop_back();
+                return -1;
+            }
+            ids.push_back(addPoint(pt));
+            return at;
+        };
+        // The lattice: its points inside each ear-clipped triangle (inside the region, then), from that triangle.
+        constexpr double kGap = 0.55; // no lattice point closer to the outline than this many h
+        const size_t first = tris.size();
+        if (area >= 4.0 * h * h) {
+            const double dy = kRow * h;
+            std::unordered_map<uint64_t, uint8_t> taken;
+            std::vector<std::array<dvec2, 3>> seeds(first);
+            for (size_t t0 = 0; t0 < first; ++t0)
+                for (int i = 0; i < 3; ++i) seeds[t0][i] = q[tris[t0][i]];
+            int32_t last = 0;
+            for (size_t t0 = 0; t0 < first; ++t0) {
+                const auto& tq = seeds[t0];
+                const double side = orient2(tq[0], tq[1], tq[2]);
+                if (side == 0.0) continue;
+                const double ylo = std::min({tq[0].y, tq[1].y, tq[2].y}), yhi = std::max({tq[0].y, tq[1].y, tq[2].y});
+                const double xlo = std::min({tq[0].x, tq[1].x, tq[2].x}), xhi = std::max({tq[0].x, tq[1].x, tq[2].x});
+                bool fresh = true;
+                for (int64_t row = int64_t(std::ceil(ylo / dy)); double(row) * dy <= yhi; ++row) {
+                    const double off = (row & 1) ? 0.5 * h : 0.0;
+                    for (int64_t col = int64_t(std::ceil((xlo - off) / h)); double(col) * h + off <= xhi; ++col) {
+                        const dvec2 x(double(col) * h + off, double(row) * dy);
+                        if (orient2(tq[0], tq[1], x) * side < 0 || orient2(tq[1], tq[2], x) * side < 0 ||
+                            orient2(tq[2], tq[0], x) * side < 0)
+                            continue;
+                        if (!taken.emplace((uint64_t(uint32_t(int32_t(row))) << 32) | uint32_t(int32_t(col)), 1).second) continue;
+                        if (nearOutline(x, kGap * h)) continue;
+                        const int32_t at = place(x, fresh ? int32_t(t0) : last, 0.0);
+                        if (at < 0) continue;
+                        last = at;
+                        fresh = false;
+                    }
+                }
+            }
+        }
+        // Off-centres: a needle's shortest side gets the apex of a near-equilateral triangle on it (or the needle's
+        // circumcentre, if nearer), when that lands clear of the outline and of the needle's corners.
+        constexpr double kNeedle = 20.0 * 3.14159265358979323846 / 180.0;
+        const size_t budget = tris.size() + 2 * cycle.size() + 64;
+        std::unordered_map<uint64_t, uint8_t> tried; // shortest sides already given a try
+        for (int round = 0; round < 8 && tris.size() < 3 * budget; ++round) {
+            bool added = false;
+            for (int32_t t = 0; t < int32_t(tris.size()); ++t) {
+                const auto tr = tris[t];
+                if (minAngle(w[tr[0]], w[tr[1]], w[tr[2]]) >= kNeedle) continue;
+                int s = 0;
+                double len[3];
+                for (int i = 0; i < 3; ++i) len[i] = glm::length(q[tr[(i + 1) % 3]] - q[tr[i]]);
+                for (int i = 1; i < 3; ++i)
+                    if (len[i] < len[s]) s = i;
+                const uint32_t a = tr[s], b = tr[(s + 1) % 3], c = tr[(s + 2) % 3];
+                if (!tried.emplace(RegionTris::key(a, b) ^ (uint64_t(c) * 0x9E3779B97F4A7C15ull), 1).second) continue;
+                const double L = len[s];
+                if (!(L > 0.3 * h) || L > 0.9 * h) continue; // (not the thin sides: a rosette of points for one needle)
+                const dvec2 m = 0.5 * (q[a] + q[b]), e = (q[b] - q[a]) / L;
+                dvec2 into(-e.y, e.x);
+                if (glm::dot(q[c] - m, into) < 0) into = -into;
+                // The circumcentre on the bisector, at distance dc from m.
+                const dvec2 ac = q[c] - q[a];
+                const double dc = (glm::dot(ac, ac) - glm::dot(ac, e) * L) / (2.0 * glm::dot(ac, into));
+                double d = 0.8660254037844386 * L;
+                if (dc > 0 && dc < d) d = dc;
+                const dvec2 x = m + into * d;
+                if (nearOutline(x, std::min(0.5 * d, kGap * h))) continue;
+                if (place(x, t, 0.5 * L) >= 0) added = true;
+            }
+            if (!added) break;
+        }
     }
 
     int cell(double x, double lo, double hi) const {
@@ -649,12 +626,14 @@ struct Cutter {
             }
             const dvec3 P = ndcOf(ids[reg.cycle[which]]), Q = ndcOf(ids[reg.cycle[(which + 1) % reg.cycle.size()]]);
             const bool inside = glm::dot(glm::cross(rn, Q - P), outward(uint32_t(reg.tags[which]))) < 0;
-            if (inside) continue;
+            if (inside && !splitMode) continue;
             tris.clear();
             earClip(p2, reg.cycle, tris);
+            refine(-1, ids, p2, reg.cycle, tris);
             for (const auto& tr : tris) {
                 outTris.push_back({ids[tr[0]], ids[tr[1]], ids[tr[2]]});
                 outParent.push_back(t);
+                if (splitMode) outInside.push_back(inside);
             }
         }
     }
@@ -743,6 +722,7 @@ struct Cutter {
             if (insideMesh == unionMode) continue;
             tris.clear();
             earClip(p2, reg.cycle, tris);
+            refine(f, ids, p2, reg.cycle, tris);
             emitPrism(ids, tris);
         }
     }
@@ -779,6 +759,7 @@ struct Cutter {
         triSegs.clear();
         outTris.clear();
         outParent.clear();
+        outInside.clear();
         degenerate = false;
         removedTriangles = prismTriangles = 0;
         n = uint32_t(r.size());
@@ -813,6 +794,17 @@ struct Cutter {
         const uint32_t nt = uint32_t(mesh.triangleCount());
         for (uint32_t t = 0; t < nt && !degenerate; ++t) processTriangle(t);
         if (degenerate) return false;
+        {
+            std::vector<double> len;
+            for (const Pt& p : pts)
+                if (p.kind == kA) len.push_back(glm::length(dvec3(mesh.positions[p.u]) - dvec3(mesh.positions[p.v])));
+            spacing = 0.0;
+            maxInside = std::max(2048.0, double(nt) / 400.0);
+            if (!len.empty()) {
+                std::nth_element(len.begin(), len.begin() + len.size() / 2, len.end());
+                spacing = len[len.size() / 2];
+            }
+        }
 
         splitParent.assign(nt, 0);
         for (auto& [t, segs] : triSegs) {
@@ -826,12 +818,14 @@ struct Cutter {
         for (uint32_t t = 0; t < nt; ++t) {
             if (splitParent[t]) continue;
             const glm::uvec3 tri = mesh.triangles[t];
-            if (insidePrism((N[tri.x] + N[tri.y] + N[tri.z]) / 3.0)) {
+            const bool inside = insidePrism((N[tri.x] + N[tri.y] + N[tri.z]) / 3.0);
+            if (inside && !splitMode) {
                 ++removedTriangles;
                 continue;
             }
             outTris.push_back({tri.x, tri.y, tri.z});
             outParent.push_back(t);
+            if (splitMode) outInside.push_back(inside);
         }
         if (!caps) return true;
         // Prism faces: split the cut ones; the rest take the status of a neighbour across an uncut edge.
@@ -875,27 +869,12 @@ struct Cutter {
             }
             std::vector<std::array<uint32_t, 3>> tris;
             earClip(p2, cyc, tris);
+            refine(f, ids, p2, cyc, tris);
             emitPrism(ids, tris);
         }
         return true;
     }
 };
-
-bool closedMesh(const Mesh& mesh) {
-    std::unordered_map<uint64_t, int> count;
-    count.reserve(mesh.triangleCount() * 3);
-    for (const glm::uvec3& t : mesh.triangles)
-        for (int i = 0; i < 3; ++i) {
-            const uint32_t a = t[i], b = t[(i + 1) % 3];
-            count[(uint64_t(a) << 32) | b] += 1;
-        }
-    for (const auto& [key, c] : count) {
-        const uint64_t twin = (key << 32) | (key >> 32);
-        auto it = count.find(twin);
-        if (c != 1 || it == count.end() || it->second != 1) return false;
-    }
-    return !mesh.triangles.empty();
-}
 
 } // namespace
 
@@ -940,8 +919,59 @@ bool cutRegion(CutShape shape, const std::vector<glm::vec2>& points, bool flip, 
     return true;
 }
 
+size_t clipMesh(Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm::dvec2>& region,
+                const std::vector<glm::dvec2>& outline, bool open) {
+    const glm::dmat4 vp(viewProj), inv = glm::inverse(vp);
+    const size_t segments = open ? outline.size() - 1 : outline.size();
+    if (outline.size() < 2 || region.size() < 3) return 0;
+    auto inside = [&](dvec2 q) { // even-odd
+        bool in = false;
+        for (size_t i = 0, j = region.size() - 1; i < region.size(); j = i++) {
+            const dvec2 a = region[i], b = region[j];
+            if ((a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) in = !in;
+        }
+        return in;
+    };
+    auto nearest = [&](dvec2 q) {
+        dvec2 best = outline[0];
+        double bestD = 1e300;
+        for (size_t i = 0; i < segments; ++i) {
+            const dvec2 a = outline[i], b = outline[(i + 1) % outline.size()], ab = b - a;
+            const double len2 = glm::dot(ab, ab);
+            const double t = len2 > 0.0 ? std::clamp(glm::dot(q - a, ab) / len2, 0.0, 1.0) : 0.0;
+            const dvec2 p = a + ab * t;
+            const double d = glm::dot(q - p, q - p);
+            if (d < bestD) {
+                bestD = d;
+                best = p;
+            }
+        }
+        return best;
+    };
+    const bool layers = !mesh.layers.empty();
+    std::vector<uint32_t> moved;
+    for (uint32_t v = 0; v < mesh.vertexCount(); ++v) {
+        const float weight = 1.0f - mesh.maskAt(v);
+        if (weight <= 0.0f || (mesh.hasHidden() && mesh.vertexHidden(v))) continue;
+        const glm::dvec4 c = vp * glm::dvec4(dvec3(mesh.positions[v]), 1.0);
+        if (c.w <= 1e-12) continue; // behind the camera
+        const dvec3 ndc = dvec3(c) / c.w;
+        if (inside(dvec2(ndc)) != open) continue;
+        const dvec2 to = nearest(dvec2(ndc));
+        glm::dvec4 w = inv * glm::dvec4(to, ndc.z, 1.0);
+        const glm::vec3 target = glm::vec3(dvec3(w) / w.w);
+        const glm::vec3 d = (target - mesh.positions[v]) * weight;
+        if (glm::dot(d, d) <= 0.0f) continue;
+        mesh.positions[v] += d;
+        if (layers) mesh.base[v] += d;
+        moved.push_back(v);
+    }
+    if (!moved.empty()) mesh.recomputeAllNormals();
+    return moved.size();
+}
+
 bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm::dvec2>& region, CutMode mode,
-             float depth, Mesh& out, std::string& error) {
+             float depth, Mesh& out, std::string& error, const Mesh* depthFrom, const std::vector<uint8_t>* plainWalls) {
     if (mesh.triangleCount() == 0) {
         error = "Cut: the Part is empty";
         return false;
@@ -975,25 +1005,38 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
     const double extent = std::max({hi.x - lo.x, hi.y - lo.y, 1e-9});
     c.eps = 1e-12 * std::max(1.0, extent);
     const bool closed = closedMesh(mesh);
+    c.plainWalls = plainWalls;
     c.unionMode = mode == CutMode::Add;
-    c.caps = closed;
+    c.splitMode = mode == CutMode::Split;
+    c.caps = closed && !c.splitMode;
     if (c.unionMode && !closed) {
         error = "Cut Add needs a closed (watertight) Part; remesh it first";
         return false;
     }
-    // Depth range of the extrusion.
+    // Depth range of the extrusion, measured on `depthFrom` when given (the Part before a symmetric cut's first copy,
+    // so a mirror image that overlaps it starts from the same surface, not from the pocket the first one made).
+    const Mesh& dm = depthFrom ? *depthFrom : mesh;
+    std::vector<dvec3> dN;
+    if (depthFrom) {
+        dN.resize(dm.vertexCount());
+        for (size_t v = 0; v < dN.size(); ++v) {
+            const dvec4 clip = c.vp * dvec4(dvec3(dm.positions[v]), 1.0);
+            dN[v] = clip.w > 1e-12 ? dvec3(clip) / clip.w : dvec3(1e300); // (behind the camera: under no shape)
+        }
+    }
+    const std::vector<dvec3>& DN = depthFrom ? dN : c.N;
     const Poly2 shape(region);
     double zFront = 1e300, zBack = -1e300;
     dvec3 frontHit(0.0), backHit(0.0); // world points of the nearest and farthest surface under the shape
-    for (uint32_t v = 0; v < c.nv; ++v)
-        if (shape.contains(dvec2(c.N[v]))) {
-            if (c.N[v].z < zFront) {
-                zFront = c.N[v].z;
-                frontHit = dvec3(mesh.positions[v]);
+    for (uint32_t v = 0; v < uint32_t(DN.size()); ++v)
+        if (shape.contains(dvec2(DN[v]))) {
+            if (DN[v].z < zFront) {
+                zFront = DN[v].z;
+                frontHit = dvec3(dm.positions[v]);
             }
-            if (c.N[v].z > zBack) {
-                zBack = c.N[v].z;
-                backHit = dvec3(mesh.positions[v]);
+            if (DN[v].z > zBack) {
+                zBack = DN[v].z;
+                backHit = dvec3(dm.positions[v]);
             }
         }
     // A shape inside one big triangle covers no vertex: also sample the surface under the shape's corners and
@@ -1010,9 +1053,9 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
         }
         centre /= double(region.size());
         if (shape.contains(centre)) samples.push_back(centre);
-        for (uint32_t t = 0; t < mesh.triangleCount(); ++t) {
-            const glm::uvec3 tri = mesh.triangles[t];
-            const dvec3 a = c.N[tri.x], b = c.N[tri.y], cc = c.N[tri.z];
+        for (uint32_t t = 0; t < dm.triangleCount(); ++t) {
+            const glm::uvec3 tri = dm.triangles[t];
+            const dvec3 a = DN[tri.x], b = DN[tri.y], cc = DN[tri.z];
             const double area = orient2(dvec2(a), dvec2(b), dvec2(cc));
             if (area == 0.0) continue;
             const dvec2 tlo = glm::min(glm::min(dvec2(a), dvec2(b)), dvec2(cc)), thi = glm::max(glm::max(dvec2(a), dvec2(b)), dvec2(cc));
@@ -1035,9 +1078,9 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
     }
     const double margin = 1e-3 * std::max(zmax - zmin, 1e-6);
     double z0 = zmin - margin, z1 = zmax + margin;
-    if (mode != CutMode::Away) {
+    if (mode == CutMode::In || mode == CutMode::Add) {
         AABB box;
-        for (const glm::vec3& p : mesh.positions) box.expand(p);
+        for (const glm::vec3& p : dm.positions) box.expand(p);
         const double size = double(std::max({box.extent().x, box.extent().y, box.extent().z}));
         const double d = std::clamp(double(depth), 1e-4, 4.0) * size;
         const dvec3 forward = glm::normalize(c.unproject({0, 0, 0.5}) - c.unproject({0, 0, -0.5}));
@@ -1076,6 +1119,10 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
         c.z0 = z0 + jitter(rng) * 1e-3;
         c.z1 = z1 + jitter(rng) * 1e-3;
         if (!c.run()) continue;
+        if (closed && !c.splitMode)
+            cleanSlivers(c.outTris, c.outParent, c.splitParent, [&](uint32_t g) {
+                return g < c.nv ? dvec3(mesh.positions[g]) : c.unproject(c.pts[g - c.nv].ndc);
+            });
         // Output vertices: every id the triangles use, in order.
         std::vector<uint32_t> remap(c.nv + c.pts.size(), ~0u), used;
         for (const auto& t : c.outTris)
@@ -1084,7 +1131,9 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
                     remap[g] = uint32_t(used.size());
                     used.push_back(g);
                 }
-        const bool changed = c.prismTriangles > 0 || c.outTris.size() != mesh.triangleCount() || used.size() != mesh.vertexCount();
+        const bool changed = c.splitMode ? !c.triSegs.empty()
+                                         : c.prismTriangles > 0 || c.outTris.size() != mesh.triangleCount() ||
+                                               used.size() != mesh.vertexCount();
         if (!changed) {
             error = "Cut: the shape misses the Part";
             return false;
@@ -1176,27 +1225,36 @@ bool cutMesh(const Mesh& mesh, const glm::mat4& viewProj, const std::vector<glm:
         }
         m.triangles.resize(ntOut);
         uint32_t capGroup = 0;
-        if (c.prismTriangles > 0) {
-            for (uint32_t gid : mesh.polygroups) capGroup = std::max(capGroup, gid);
+        if (c.splitMode) {
+            for (uint32_t gid : mesh.facegroups) capGroup = std::max(capGroup, gid);
             capGroup += 1;
-            m.ensurePolygroups(0);
-        } else if (mesh.hasPolygroups()) {
-            m.polygroups.resize(ntOut);
+            m.ensureFaceGroups(0);
+        } else if (c.prismTriangles > 0) {
+            for (uint32_t gid : mesh.facegroups) capGroup = std::max(capGroup, gid);
+            capGroup += 1;
+            m.ensureFaceGroups(0);
+        } else if (mesh.hasFaceGroups()) {
+            m.facegroups.resize(ntOut);
         }
         if (mesh.hasHidden()) m.hidden.assign(ntOut, 0);
         if (mesh.hasUvs()) m.uvs.assign(ntOut * 3, glm::vec2(0.0f));
         if (mesh.hasUvFlags()) m.uvFlags.assign(ntOut * 3, 0);
         std::vector<uint32_t> newIndex(mesh.triangleCount(), Mesh::kNoQuad);
+        std::unordered_map<uint32_t, uint32_t> insideGroup; // splitMode: source group -> its inside's new group
         for (size_t t = 0; t < ntOut; ++t) {
             const auto& tr = c.outTris[t];
             m.triangles[t] = glm::uvec3(remap[tr[0]], remap[tr[1]], remap[tr[2]]);
             const int64_t parent = c.outParent[t];
             if (parent < 0) {
-                if (!m.polygroups.empty()) m.polygroups[t] = capGroup;
+                if (!m.facegroups.empty()) m.facegroups[t] = capGroup;
                 continue;
             }
             const uint32_t pt = uint32_t(parent);
-            if (!m.polygroups.empty()) m.polygroups[t] = mesh.polygroupAt(pt);
+            if (!m.facegroups.empty()) m.facegroups[t] = mesh.facegroupAt(pt);
+            if (c.splitMode && c.outInside[t]) { // each group the shape crosses gets a new group for its inside
+                const auto it = insideGroup.emplace(m.facegroups[t], capGroup + uint32_t(insideGroup.size()));
+                m.facegroups[t] = it.first->second;
+            }
             if (mesh.hasHidden()) m.hidden[t] = mesh.hidden[pt];
             if (!c.splitParent[pt]) {
                 newIndex[pt] = uint32_t(t);
@@ -1243,13 +1301,15 @@ void registerCutCommands(CommandRegistry& registry) {
         {"cut",
          "Cut the active Part with a shape drawn on the screen (Line, Lasso, Rectangle or Polyline), extruded along "
          "the view. Modes: away (remove what the shape covers, through the whole Part, and close it with a flat cap), "
-         "in (cut a flat-bottomed pocket `depth` deep), add (add the shape extruded `depth` out of the surface). The "
-         "result stays watertight. Coordinates are normalised (-1..1, y up) in the given view; without a view the "
+         "in (cut a flat-bottomed pocket `depth` deep), add (add the shape extruded `depth` out of the surface), clip "
+         "(remove nothing: press what lies on the shaded side of a line, or outside a closed shape, flat onto the "
+         "shape's outline, like a clip brush), split (remove nothing: cut the faces along the shape's outline and give "
+         "what lies inside the shape a new face group, per group it crosses). The result stays watertight. Coordinates are normalised (-1..1, y up) in the given view; without a view the "
          "shape is drawn on the Part seen from the front (+Z).",
          {{"shape", T::String, "line, lasso, rect or polyline. Default lasso.", false},
           {"points", T::String, "The shape's points \"x0 y0 x1 y1 ...\": two for a line (or a rect's corners), three or "
                                 "more for a lasso, two or more for a polyline.", true},
-          {"mode", T::String, "away, in or add. Default away.", false},
+          {"mode", T::String, "away, in, add, clip or split. Default away.", false},
           {"depth", T::Number, "In and add: how deep or tall, as a fraction of the Part's size (0.001-4). Default 0.1.", false},
           {"flip", T::Bool, "Line and open polyline: cut the right side instead of the left. Default false.", false},
           {"closed", T::Bool, "Polyline: a closed polygon (cuts its inside) instead of a bent line. Default false.", false},
@@ -1257,12 +1317,13 @@ void registerCutCommands(CommandRegistry& registry) {
           {"symmetry", T::String, "Mirror axes, e.g. \"x\": the mirror image of the shape cuts too (default none).", false}},
          [](Document& doc, const Args& a) -> CommandResult {
              if (doc.mesh.triangleCount() == 0) return {false, "The Part is empty"};
-             if (!doc.mesh.zspheres.empty()) return {false, "Cut: make Forge Spheres into a mesh first"};
+             if (!doc.mesh.forgespheres.empty()) return {false, "Cut: make Forge Spheres into a mesh first"};
+             if (!doc.mesh.tube.empty()) return {false, "Cut: bake the Tube first"};
              if (doc.mesh.micro) return {false, "Cut: apply or remove the micro level first"};
              CutShape shape = CutShape::Lasso;
              CutMode mode = CutMode::Away;
              if (!parseCutShape(argString(a, "shape", "lasso"), shape)) return {false, "Cut: shape is line, lasso, rect or polyline"};
-             if (!parseCutMode(argString(a, "mode", "away"), mode)) return {false, "Cut: mode is away, in or add"};
+             if (!parseCutMode(argString(a, "mode", "away"), mode)) return {false, "Cut: mode is away, in, add, clip or split"};
              std::vector<glm::vec2> points;
              {
                  const std::string text = argString(a, "points");
@@ -1285,6 +1346,34 @@ void registerCutCommands(CommandRegistry& registry) {
              std::vector<glm::dvec2> region;
              if (!cutRegion(shape, points, argBool(a, "flip", false), argBool(a, "closed", false), region, error))
                  return {false, error};
+             if (mode == CutMode::Clip) {
+                 // The outline the vertices are pressed onto: a line or open polyline runs on far past its ends.
+                 const bool open = shape == CutShape::Line || (shape == CutShape::Polyline && !argBool(a, "closed", false));
+                 std::vector<glm::dvec2> outline;
+                 for (const glm::vec2& p : points)
+                     if (outline.empty() || glm::length(glm::dvec2(p) - outline.back()) > 1e-6) outline.push_back(glm::dvec2(p));
+                 if (shape == CutShape::Line && outline.size() > 2) outline = {outline.front(), outline.back()};
+                 if (shape == CutShape::Rect && outline.size() == 2) {
+                     const glm::dvec2 p = outline[0], q = outline[1];
+                     outline = {p, {q.x, p.y}, q, {p.x, q.y}};
+                 }
+                 if (open) {
+                     const glm::dvec2 d0 = glm::normalize(outline[1] - outline[0]);
+                     const glm::dvec2 d1 = glm::normalize(outline.back() - outline[outline.size() - 2]);
+                     outline.front() -= d0 * 1000.0;
+                     outline.back() += d1 * 1000.0;
+                 }
+                 Mesh m = doc.mesh;
+                 size_t moved = 0;
+                 for (const SymCopy& copy : copies) {
+                     glm::mat4 inv(glm::transpose(copy.m));
+                     inv[3] = glm::vec4(copy.pivot - glm::transpose(copy.m) * copy.pivot, 1.0f);
+                     moved += clipMesh(m, vp * inv, region, outline, open);
+                 }
+                 if (moved == 0) return {true, "Clip: the shape misses the Part"};
+                 doc.replaceMeshUndoable(std::move(m), "Clip");
+                 return {true, "Clip: " + std::to_string(moved) + " vertices pressed flat"};
+             }
              const float depth = float(argNumber(a, "depth", 0.1));
              // A mirror image of the shape that lands on the shape itself (a rectangle across the mirror plane) would
              // cut the same prism twice: skip it.
@@ -1303,12 +1392,43 @@ void registerCutCommands(CommandRegistry& registry) {
                      }
                  return true;
              };
+             // Walls two copies share (a rectangle across the mirror plane: its top and bottom): plain on both.
+             std::vector<std::vector<uint8_t>> plain(copies.size(), std::vector<uint8_t>(region.size(), 0));
+             if (copies.size() > 1) {
+                 std::vector<std::vector<glm::dvec4>> planes(copies.size());
+                 for (size_t i = 0; i < copies.size(); ++i) {
+                     glm::mat4 inv(glm::transpose(copies[i].m));
+                     inv[3] = glm::vec4(copies[i].pivot - glm::transpose(copies[i].m) * copies[i].pivot, 1.0f);
+                     const glm::dmat4 back = glm::inverse(glm::dmat4(vp * inv));
+                     auto world = [&](glm::dvec2 r, double z) {
+                         const glm::dvec4 w = back * glm::dvec4(r, z, 1.0);
+                         return glm::dvec3(w) / w.w;
+                     };
+                     for (size_t k = 0; k < region.size(); ++k) {
+                         const glm::dvec3 a = world(region[k], -0.5), b = world(region[(k + 1) % region.size()], -0.5),
+                                          c = world(region[k], 0.5);
+                         const glm::dvec3 nrm = glm::normalize(glm::cross(b - a, c - a));
+                         planes[i].push_back(glm::dvec4(nrm, glm::dot(nrm, a)));
+                     }
+                 }
+                 const double size = double(glm::length(doc.mesh.bounds().extent())) + 1e-9;
+                 for (size_t i = 0; i < copies.size(); ++i)
+                     for (size_t j = i + 1; j < copies.size(); ++j)
+                         for (size_t k = 0; k < region.size(); ++k)
+                             for (size_t l = 0; l < region.size(); ++l) {
+                                 const glm::dvec4 P = planes[i][k], Q = planes[j][l];
+                                 const double dot = glm::dot(glm::dvec3(P), glm::dvec3(Q));
+                                 if (std::abs(std::abs(dot) - 1.0) < 1e-7 && std::abs(P.w - (dot > 0 ? Q.w : -Q.w)) < 1e-6 * size)
+                                     plain[i][k] = plain[j][l] = 1;
+                             }
+             }
              Mesh current;
              const Mesh* src = &doc.mesh;
              size_t applied = 0;
              std::string lastError;
              std::vector<glm::mat4> done;
-             for (const SymCopy& copy : copies) {
+             for (size_t ci = 0; ci < copies.size(); ++ci) {
+                 const SymCopy& copy = copies[ci];
                  // The copy of the shape: points p with copy^-1(p) inside the original.
                  glm::mat4 inv(glm::transpose(copy.m));
                  inv[3] = glm::vec4(copy.pivot - glm::transpose(copy.m) * copy.pivot, 1.0f);
@@ -1316,18 +1436,24 @@ void registerCutCommands(CommandRegistry& registry) {
                  if (std::any_of(done.begin(), done.end(), [&](const glm::mat4& d) { return sameCutter(d, view); })) continue;
                  done.push_back(view);
                  Mesh next;
-                 if (!cutMesh(*src, view, region, mode, depth, next, lastError)) continue;
+                 if (!cutMesh(*src, view, region, mode, depth, next, lastError, &doc.mesh, &plain[ci])) {
+                     // A mirror image beside the Part cuts nothing; any other failure cuts nothing at all, never one
+                     // side only (Discord, dm4nd: with symmetry on, a cut sometimes took one side).
+                     if (lastError.find("misses") != std::string::npos) continue;
+                     if (copies.size() > 1)
+                         lastError += lastError.find("whole Part") != std::string::npos
+                                          ? " (with its mirror image: turn symmetry off for this cut)"
+                                          : " (nothing was cut, on either side)";
+                     return {false, lastError};
+                 }
                  current = std::move(next);
                  src = &current;
                  ++applied;
              }
-             if (applied == 0) {
-                 if (lastError.find("misses") != std::string::npos) return {true, lastError};
-                 return {false, lastError};
-             }
+             if (applied == 0) return {true, lastError}; // (every copy missed)
              const size_t before = doc.mesh.triangleCount();
              doc.replaceMeshUndoable(std::move(current), "Cut");
-             const char* verb = mode == CutMode::Add ? "Cut Add" : mode == CutMode::In ? "Cut In" : "Cut Away";
+             const char* verb = mode == CutMode::Add ? "Cut Add" : mode == CutMode::In ? "Cut In" : mode == CutMode::Split ? "Cut Split" : "Cut Away";
              return {true, std::string(verb) + ": " + std::to_string(before) + " -> " +
                                std::to_string(doc.mesh.triangleCount()) + " triangles"};
          }});

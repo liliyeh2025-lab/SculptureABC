@@ -5,26 +5,38 @@
 // prompt (Save / Don't Save / Cancel) before new, open and quit, File > Open
 // Recent and autosave with crash recovery. Prompts only appear in interactive
 // sessions; --render, --record and demos run straight through.
+#include "ai/SpaceHealth.h"
 #include "app/App.h"
+#include "app/NativeDialog.h"
 #include "app/Support.h"
+#include "app/BackgroundRestore.h"
+#include "app/BigMeshTip.h"
+#include "core/BuildStamp.h"
 #include "app/LookSchemes.h"
+#include "core/ManagedPolicy.h"
 #include "app/CrashLog.h"
+#include "core/LegacyNames.h"
 #include "core/SplatCapture.h"
 #include "app/Ui.h"
 #include "app/I18n.h"
+#include "app/UserData.h"
 
 #include "ai/Http.h"
 
-#include "core/Matcap.h"
+#include "core/LitSphere.h"
 #include "core/Project.h"
+#include "core/SingleInstance.h"
 
 #include <imgui.h>
+#include <imgui_internal.h> // (BringWindowToDisplayFront: the update banner)
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -37,7 +49,6 @@ namespace {
 
 const SDL_DialogFileFilter kProjectFilters[] = {{"SculptForge project", "sfproj"}, {"All files", "*"}};
 constexpr const char* kUnsavedPopup = "Unsaved Changes";
-constexpr const char* kRestorePopup = "Restore Autosave?";
 
 std::filesystem::path fsPath(const std::string& p) { return std::filesystem::path(std::u8string(p.begin(), p.end())); }
 std::string utf8(const std::filesystem::path& p) {
@@ -45,6 +56,7 @@ std::string utf8(const std::filesystem::path& p) {
     return std::string(s.begin(), s.end());
 }
 std::string autosavePath(const std::string& prefDir) { return prefDir + "autosave.sfproj"; }
+std::string autosavePrevPath(const std::string& prefDir) { return prefDir + "autosave.prev.sfproj"; }
 bool fileExists(const std::string& p) {
     std::error_code ec;
     return std::filesystem::is_regular_file(fsPath(p), ec);
@@ -64,11 +76,11 @@ void readBool(const Json& j, const char* key, bool& v) { v = j[key].asBool(v); }
 
 // Save As dialog: a cancelled dialog is reported as an empty path so a pending
 // "save, then quit/open/new" is dropped instead of firing on a later save.
-// "matcaps/<name>.png" with the characters project attachment names allow.
-std::string matcapAttachmentName(const std::string& name) {
+// "lit spheres/<name>.png" with the characters project attachment names allow.
+std::string litsphereAttachmentName(const std::string& name) {
     std::string safe;
     for (unsigned char c : name) safe += std::isalnum(c) || c == ' ' || c == '_' || c == '-' || c >= 0x80 ? char(c) : '_';
-    return "matcaps/" + (safe.empty() ? std::string("MatCap") : safe) + ".png";
+    return "litspheres/" + (safe.empty() ? std::string("LitSphere") : safe) + ".png";
 }
 
 void SDLCALL onProjectChosen(void* userdata, const char* const* files, int) {
@@ -81,42 +93,132 @@ void SDLCALL onProjectChosen(void* userdata, const char* const* files, int) {
 
 bool App::interactive() const { return options_.renderPath.empty() && options_.recordPath.empty() && !demo_; }
 
+// The Windows installer's "Check for updates once a day" box (bin/installer.json next to the program, written by the
+// installer): applied once per installer run, so a reinstall sets it again and Preferences > Updates stays free in between.
+void App::applyInstallerUpdateChoice() {
+    const char* base = SDL_GetBasePath();
+    if (!base) return;
+    const std::string path = std::string(base) + "installer.json";
+    std::string text;
+    std::error_code ec;
+    {
+        std::ifstream f(fsPath(path), std::ios::binary);
+        if (!f) return;
+        text.assign(std::istreambuf_iterator<char>(f), {});
+    }
+    const auto when = std::filesystem::last_write_time(fsPath(path), ec);
+    if (ec) return;
+    const int64_t stamp = std::chrono::duration_cast<std::chrono::seconds>(when.time_since_epoch()).count();
+    applyInstallerChoice(parseInstallerChoice(text), stamp, installerStamp_, checkUpdates_);
+}
+
 void App::initProject() {
     if (!interactive()) return;
-    if (char* pref = SDL_GetPrefPath("SculptForge", "SculptForge")) {
-        prefDir_ = pref;
-        SDL_free(pref);
-    }
+    prefDir_ = userDataDir();
+    setProjectAutosaveFolder(prefDir_); // (its autosave may name a streamed level's file by path: core/Project.h)
     if (prefDir_.empty()) return;
-    std::ifstream f(fsPath(prefDir_ + "project.json"), std::ios::binary);
+    std::string prefsText;
+    bool readable = false;
+    { // (closed before anything is written: on Windows a file held open can't be replaced, "Access is denied")
+        std::ifstream f(fsPath(prefDir_ + "project.json"), std::ios::binary);
+        readable = bool(f);
+        if (f) prefsText.assign(std::istreambuf_iterator<char>(f), {});
+    }
     Json prefs;
     std::string err;
-    const bool hadPrefs = f && Json::parse(std::string(std::istreambuf_iterator<char>(f), {}), prefs, err);
+    const bool hadPrefs = readable && Json::parse(prefsText, prefs, err);
     if (hadPrefs) {
         // An install from before SculptForge-style keys were the default, that never stored its key style: it had
-        // the ZBrush-style keys, and keeps them (initActions applies the style).
+        // the Classic sculpting keys, and keeps them (initActions applies the style).
         if (prefs["input_style"].isNumber()) startInputStyle_ = std::clamp(int(prefs["input_style"].asNumber(1)), 0, 3);
         if (!uiPrefs_.inputStyleSaved && !uiConfigDeterministic_) uiPrefs_.inputStyle = startInputStyle_ >= 0 ? startInputStyle_ : 0;
         for (const auto& p : prefs["recent_files"].items())
             if (p.isString()) recentFiles_.push_back(p.asString());
         autosaveMinutes_ = std::clamp(int(prefs["autosave_minutes"].asNumber(autosaveMinutes_)), 0, 120);
-        // Updated since the last start (a new install has no prefs yet and gets the LightBox instead).
+        // Updated since the last start (a new install has no prefs yet and gets the Library instead).
         const std::string lastSeen = prefs["last_seen_version"].isString() ? prefs["last_seen_version"].asString() : "";
         showWhatsNew_ = lastSeen != SCULPTFORGE_VERSION;
+        // (the membership card's update moment: a newer version than the last start's)
+        updatedThisStart_ = !lastSeen.empty() && compareVersions(SCULPTFORGE_VERSION, lastSeen) > 0;
+        if (updatedThisStart_) whatsNewSince_ = lastSeen; // What's New then shows every version since that one
         checkUpdates_ = prefs["check_updates"].asBool(checkUpdates_);
         updateCheckedAt_ = int64_t(prefs["update_checked_at"].asNumber(0));
+        installerStamp_ = int64_t(prefs["installer_stamp"].asNumber(0));
         if (prefs["update_skipped"].isString()) updateSkipped_ = prefs["update_skipped"].asString();
-        sculptSeconds_ = addSculptTime(prefs["sculpt_seconds"].asNumber(0.0), 0.0);
-        supportReminderDone_ = prefs["support_reminder_done"].asBool(false);
-        supportCardPrefs_.enabled = prefs["support_card"].asBool(true);
-        supportCardPrefs_.supporter = prefs["supporter"].asBool(false);
+        memberBuilds_ = prefs["member_builds"].asBool(false); // (the token itself is in the keychain only)
+        if (prefs["member_login"].isString()) memberLogin_ = prefs["member_login"].asString().substr(0, 39);
+        if (prefs["update_channel"].isString())
+            updateChannel_ = prefs["update_channel"].asString() == "preview" ? UpdateChannel::Preview : UpdateChannel::Stable;
+        applyUpdatePolicy();
+        featuredLaunch_ = uint64_t(std::clamp(prefs["featured_launch"].asNumber(0), 0.0, 1e12));
+        for (const Json& h : prefs["featured_hidden"].items())
+            if (h.isString() && featuredHidden_.size() < 64) featuredHidden_.push_back(h.asString());
+        // The membership cards (Support.h). ("support_card": false, the old switch, and "supporter" from before
+        // 0.11.1 are honoured as they were: a member said so.)
+        supportCardPrefs_.supporter = prefs["supporter"].asBool(false) || !prefs["support_card"].asBool(true);
+        bigMeshTipDone_ = prefs["big_mesh_tip_done"].asBool(false);
         supportCardPrefs_.shownAt = int64_t(prefs["support_card_shown_at"].asNumber(0));
-        supportCardPrefs_.laterAt = int64_t(prefs["support_card_later_at"].asNumber(0));
-        if (prefs["support_card_version"].isString()) supportCardPrefs_.shownVersion = prefs["support_card_version"].asString();
+        supportCardPrefs_.updateOwed = prefs["update_card_owed"].asBool(false);
+        if (prefs["appeal_version"].isString()) supportCardPrefs_.appealVersion = prefs["appeal_version"].asString().substr(0, 40);
+        supportCardPrefs_.hiddenUntil = int64_t(prefs["member_card_hidden_until"].asNumber(0));
+        supportCardPrefs_.appealHiddenUntil = int64_t(prefs["appeal_hidden_until"].asNumber(0));
+        supportCardPrefs_.appealHero = int(prefs["appeal_hero"].asNumber(-1));
+        // A store build's remembered membership (core/StoreMembership.h; the store's own answer replaces it at each start).
+        storeCache_.confirmedAt = int64_t(prefs["store_member_confirmed_at"].asNumber(0));
+        storeCache_.highestSeen = int64_t(prefs["store_clock_seen"].asNumber(0));
+        if (prefs["store_member_product"].isString() && store::isMemberProduct(prefs["store_member_product"].asString()))
+            storeCache_.product = prefs["store_member_product"].asString();
+        storeCache_.ended = prefs["store_member_ended"].asBool(false);
+        // Member sign-in's token (core/MemberToken.h): counts only once it verifies for this install (tickMemberSignin).
+        if (prefs["signin_token"].isString() && prefs["signin_token"].asString().size() <= membertoken::kAnswerMax)
+            signinToken_.token = prefs["signin_token"].asString();
+        signinToken_.iat = int64_t(prefs["signin_iat"].asNumber(0));
+        signinToken_.highestSeen = int64_t(prefs["signin_clock_seen"].asNumber(0));
+        signinToken_.revoked = prefs["signin_revoked"].asBool(false);
+        signinToken_.ended = prefs["signin_ended"].asBool(false);
+        // A pasted member key, verified again now (Support.h restoreMemberKey): an edited one counts as none.
+        restoreMemberKey(supportCardPrefs_, prefs["member_key"].isString() ? prefs["member_key"].asString() : std::string(),
+                         memberkey::dayFromUnix(memberClock()));
+        if (prefs["member_card_challenge"].isString())
+            supportCardPrefs_.challengeSeen = prefs["member_card_challenge"].asString().substr(0, 32);
+        { // the backoff and the milestones' counts (this computer only: never sent)
+            auto count = [&](const char* key) { return int(std::clamp(prefs[key].asNumber(0), 0.0, 1e8)); };
+            supportCardPrefs_.notNow = count("member_card_not_now");
+            supportCardPrefs_.shownCount = count("member_card_shown");
+            supportCardPrefs_.starts = count("member_card_starts");
+            supportCardPrefs_.saves = count("member_card_saves");
+            supportCardPrefs_.milestonesShown = unsigned(count("member_card_milestones")) & 7u;
+            supportCardPrefs_.sculptSeconds = std::clamp(prefs["member_card_sculpt_seconds"].asNumber(0), 0.0, 1e9);
+            // The last update check's "support" block (core/UpdateCheck.h), for the card's honest line.
+            if (const Json& f = prefs["member_card_feed"]; f.isObject()) {
+                SupportFeed& feed = supportCardPrefs_.feed;
+                feed.present = true;
+                for (const Json& n : f["funded"].items())
+                    if (n.isString() && feed.funded.size() < 5) feed.funded.push_back(sanitizeSupporterName(n.asString()));
+                feed.foundingTaken = int(std::clamp(f["founding_taken"].asNumber(-1), -1.0, 1e5));
+                feed.foundingLimit = int(std::clamp(f["founding_limit"].asNumber(-1), -1.0, 1e5));
+                feed.memberRequests = int(std::clamp(f["member_requests"].asNumber(-1), -1.0, 1e5));
+            }
+        }
+        discordPrefs_.enabled = prefs["discord_presence"].asBool(false); // Preferences > Integrations (PanelIntegrations.cpp)
+        // The file-name and challenge options of 0.11 to 0.14.0 are gone: whoever had one on gets a note until dismissed
+        // (their keys are never written again; the note's own key keeps it across sessions until then).
+        discordPrefs_.optionsNote = prefs["discord_options_note"].asBool(false) || prefs["discord_challenge_shown"].asBool(false) ||
+                                    prefs["discord_file_name_shown"].asBool(false);
         // The look (0.10.7): what the last session used, unless ui.json names one. An install from before 0.10.7
-        // remembers neither and keeps the Classic look with the ZBrush-style layout; the new-look card offers the
+        // remembers neither and keeps the Classic look with the Classic layout; the new-look card offers the
         // new default once (PanelSupport.cpp).
         newLookCardDone_ = prefs["new_look_card_done"].asBool(false);
+        quickTourDone_ = prefs["quick_tour_done"].asBool(false);
+        uiPrefs_.confirmSubdivide = prefs["confirm_subdivide"].asBool(uiPrefs_.confirmSubdivide); // (Don't ask again)
+        uiPrefs_.confirmRemeshLevels = prefs["confirm_remesh_levels"].asBool(uiPrefs_.confirmRemeshLevels);
+        recentColors_.clear();
+        for (const auto& c : prefs["recent_colors"].items()) {
+            if (recentColors_.size() >= kRecentColorsMax || !c.isArray()) break;
+            glm::vec3 v(0.0f);
+            readVec3(c, v);
+            recentColors_.push_back(glm::clamp(v, glm::vec3(0.0f), glm::vec3(1.0f)));
+        }
         if (!uiPrefs_.lookSaved && !uiConfigDeterministic_) {
             UiPrefs saved = uiPrefs_;
             if (!lookFromJson(prefs["ui_look"], saved)) {
@@ -132,41 +234,103 @@ void App::initProject() {
     } else {
         showWelcome_ = options_.uiTest.empty() && options_.demo.empty() && !options_.benchmark; // the first start: no prefs yet
         startInputStyle_ = uiPrefs_.inputStyle; // a new install: SculptForge's keys until the welcome's choice
+        // The OS language, if SculptForge has it (PanelSupport.cpp). Never for a headless display, a test, a demo, a
+        // studio build (its profile sets the language) or a ui.json someone already made.
+        const char* driver = SDL_GetCurrentVideoDriver();
+        const bool noScreen = driver && (std::strcmp(driver, "offscreen") == 0 || std::strcmp(driver, "dummy") == 0);
+        if (showWelcome_ && !noScreen && !uiConfigDeterministic_ && !studioMembership() && !fileExists(uiConfigPath()))
+            offerFirstRunLanguage(osLanguageTag());
         newLookCardDone_ = true; // a new install starts in the new look (or ui.json's): nothing to announce
     }
+    applyInstallerUpdateChoice();
+    initSelfUpdate(); // a just-installed version counts its start (PanelUpdate.cpp)
     recentFiles_ = pruneRecentFiles(std::move(recentFiles_), fileExists);
+    // (the starts milestone: counted on this computer only, never sent)
+    if (!supportCardTestMode()) supportCardPrefs_.starts = std::min(supportCardPrefs_.starts + 1, 100000000);
+    ++featuredLaunch_; // (the featured creator card moves on a start: core/Featured.h)
+    loadFeaturedCache();
     saveProjectPrefs(); // records this version, so What's New shows once
-    // The support card: decided here, while starting, and never again this session (Support.h). Its picture is
-    // decoded on a worker thread only if it shows.
+    updateDiscordPresence(); // on if it was left on (PanelIntegrations.cpp)
+    // The full membership card on the first start (Support.h); after an update, the small card's moment; then a
+    // milestone due (the starts are counted above).
+    startupUpdateMoment();
     launchSupportCard(!hadPrefs,
                       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
                       supportCardTestMode());
+    memberMilestoneCheck();
 
 #if SF_UPDATE_CHECK
     const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    if (checkUpdates_ && options_.uiTest.empty() && !std::getenv("SF_NO_UPDATE_CHECK") && updateCheckDue(updateCheckedAt_, now))
+    applyUpdatePolicy();
+    if (updateCheckWanted(checkUpdates_, std::getenv("SF_NO_UPDATE_CHECK") != nullptr,
+                          !options_.uiTest.empty() || !options_.benchmarkScript.empty(), // (a take: local only)
+                          updateCheckedAt_, now))
         startUpdateCheck(false);
 #endif
+    { // The launch appeal waits half an hour after a crash (recovery first): the crash log's marker (CrashLog.h
+      // previousCrashed) and the time of its last line (the previous log's last write).
+        const int64_t nowSec =
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        int64_t crashedAt = 0;
+        std::error_code ec;
+        if (crashlog::previousCrashed() && !crashlog::previousPath().empty()) {
+            const auto written = std::filesystem::last_write_time(fsPath(crashlog::previousPath()), ec);
+            if (!ec)
+                crashedAt = nowSec - int64_t(std::chrono::duration_cast<std::chrono::seconds>(
+                                                 std::filesystem::file_time_type::clock::now() - written).count());
+        }
+        launchAppealCrashRecent_ = crashRestartRecent(crashlog::previousCrashed(), crashedAt, nowSec);
+    }
+    launchAppeal(); // (after the update policy: a studio's update lock counts)
 
     // An autosave newer than the last clean exit means the previous session ended unexpectedly.
     std::error_code ec;
-    const auto autosave = fsPath(autosavePath(prefDir_)), marker = fsPath(prefDir_ + "clean_exit");
+    auto autosave = fsPath(autosavePath(prefDir_));
+    const auto marker = fsPath(prefDir_ + "clean_exit");
+    if (!std::filesystem::is_regular_file(autosave, ec)) autosave = fsPath(autosavePrevPath(prefDir_)); // (the one before a skipped prompt)
     if (std::filesystem::is_regular_file(autosave, ec)) {
         const auto saved = std::filesystem::last_write_time(autosave, ec);
         std::error_code ec2;
         const auto exited = std::filesystem::last_write_time(marker, ec2);
         offerRestore_ = !ec && (ec2 || saved > exited);
+#ifdef SF_IOS
+        // (iPadOS ends apps without a clean quit; a sculpt saved on the way to the background comes back without the crash prompt)
+        std::error_code ec3;
+        const auto bgMarker = fsPath(prefDir_ + "background_saved");
+        const auto bgSaved = std::filesystem::last_write_time(bgMarker, ec3);
+        if (background::restoresQuietly(offerRestore_, !ec3, saved, bgSaved)) offerRestore_ = false, restoreQuietly_ = true;
+#endif
     }
+}
+
+// The autosave (or the one before a skipped prompt) opened as unsaved work.
+void App::restoreAutosave() {
+    std::error_code existsEc;
+    const std::string autosave = std::filesystem::is_regular_file(fsPath(autosavePath(prefDir_)), existsEc)
+                                     ? autosavePath(prefDir_) : autosavePrevPath(prefDir_);
+    runCommand("open_project", {{"path", autosave}});
+    if (doc_.path == autosave) {
+        doc_.path.clear();     // Save asks where to put it
+        doc_.modified = true;  // still unsaved work
+        autosaveWritten_ = true;
+    }
+}
+
+void App::markBackgroundSaved() {
+    if (prefDir_.empty() || instanceLockWaiting_) return;
+    std::ofstream(fsPath(prefDir_ + "background_saved"), std::ios::binary | std::ios::trunc) << "saved on the way to the background\n";
 }
 
 void App::finishProject() {
     if (!interactive() || prefDir_.empty()) return;
+    finishSelfUpdate(); // an update left for Later installs now
     saveProjectPrefs();
+    dropKeptAutosave();
     std::ofstream(fsPath(prefDir_ + "clean_exit"), std::ios::binary | std::ios::trunc) << "SculptForge exited normally\n";
 }
 
 void App::saveProjectPrefs() {
-    if (prefDir_.empty()) return;
+    if (prefDir_.empty() || instanceLockWaiting_) return; // (a copy without the one-copy lock never writes what the other one owns)
     Json prefs = Json::object(), recent = Json::array();
     for (const auto& p : recentFiles_) recent.push(p);
     prefs.set("recent_files", std::move(recent));
@@ -174,22 +338,120 @@ void App::saveProjectPrefs() {
     if (startInputStyle_ >= 0) prefs.set("input_style", startInputStyle_);
     prefs.set("last_seen_version", std::string(SCULPTFORGE_VERSION));
     prefs.set("check_updates", checkUpdates_);
+    prefs.set("installer_stamp", double(installerStamp_));
     prefs.set("update_checked_at", double(updateCheckedAt_));
+    prefs.set("featured_launch", double(featuredLaunch_));
+    if (!featuredHidden_.empty()) {
+        Json hidden = Json::array();
+        for (const std::string& h : featuredHidden_) hidden.push(h);
+        prefs.set("featured_hidden", std::move(hidden));
+    }
     if (!updateSkipped_.empty()) prefs.set("update_skipped", updateSkipped_);
-    prefs.set("sculpt_seconds", std::floor(sculptSeconds_)); // for the one support reminder (Support.h); stays here
-    prefs.set("support_reminder_done", supportReminderDone_);
-    prefs.set("support_card", supportCardPrefs_.enabled); // the support card at launch (Support.h)
-    prefs.set("supporter", supportCardPrefs_.supporter);
+    prefs.set("update_channel", std::string(updateChannel_ == UpdateChannel::Preview ? "preview" : "stable"));
+    prefs.set("member_builds", memberBuilds_ && !memberSessionOnly_);
+    if (memberBuilds_ && !memberSessionOnly_ && !memberLogin_.empty()) prefs.set("member_login", memberLogin_);
+    prefs.set("supporter", supportCardPrefs_.supporter); // the membership cards (Support.h)
+    prefs.set("big_mesh_tip_done", bigMeshTipDone_); // the one big-mesh tip (BigMeshTip.h)
     prefs.set("support_card_shown_at", double(supportCardPrefs_.shownAt));
-    prefs.set("support_card_later_at", double(supportCardPrefs_.laterAt));
-    if (!supportCardPrefs_.shownVersion.empty()) prefs.set("support_card_version", supportCardPrefs_.shownVersion);
+    if (!supportCardPrefs_.appealVersion.empty()) prefs.set("appeal_version", supportCardPrefs_.appealVersion);
+    if (supportCardPrefs_.updateOwed) prefs.set("update_card_owed", true);
+    prefs.set("member_card_hidden_until", double(supportCardPrefs_.hiddenUntil));
+    if (supportCardPrefs_.appealHiddenUntil > 0) prefs.set("appeal_hidden_until", double(supportCardPrefs_.appealHiddenUntil));
+    if (supportCardPrefs_.appealHero >= 0) prefs.set("appeal_hero", supportCardPrefs_.appealHero);
+    if (storeCache_.confirmedAt > 0) prefs.set("store_member_confirmed_at", double(storeCache_.confirmedAt));
+    if (storeCache_.highestSeen > 0) prefs.set("store_clock_seen", double(storeCache_.highestSeen));
+    if (!storeCache_.product.empty()) prefs.set("store_member_product", storeCache_.product);
+    if (storeCache_.ended) prefs.set("store_member_ended", true);
+    if (!signinToken_.token.empty()) prefs.set("signin_token", signinToken_.token); // (signed, bound to this install: not secret)
+    if (signinToken_.iat > 0) prefs.set("signin_iat", double(signinToken_.iat));
+    if (signinToken_.highestSeen > 0) prefs.set("signin_clock_seen", double(signinToken_.highestSeen));
+    if (signinToken_.revoked) prefs.set("signin_revoked", true);
+    if (signinToken_.ended) prefs.set("signin_ended", true);
+    if (!supportCardPrefs_.memberKey.empty()) prefs.set("member_key", supportCardPrefs_.memberKey);
+    if (!supportCardPrefs_.challengeSeen.empty()) prefs.set("member_card_challenge", supportCardPrefs_.challengeSeen);
+    {
+        const SupportCardPrefs& c = supportCardPrefs_;
+        prefs.set("member_card_not_now", c.notNow);
+        prefs.set("member_card_shown", c.shownCount);
+        prefs.set("member_card_starts", c.starts);
+        prefs.set("member_card_saves", c.saves);
+        prefs.set("member_card_milestones", int(c.milestonesShown));
+        prefs.set("member_card_sculpt_seconds", std::floor(c.sculptSeconds));
+        if (c.feed.present) {
+            Json f = Json::object(), funded = Json::array();
+            for (const auto& n : c.feed.funded) funded.push(n);
+            f.set("funded", std::move(funded));
+            f.set("founding_taken", c.feed.foundingTaken);
+            f.set("founding_limit", c.feed.foundingLimit);
+            f.set("member_requests", c.feed.memberRequests);
+            prefs.set("member_card_feed", std::move(f));
+        }
+    }
+    prefs.set("discord_presence", discordPrefs_.enabled); // Preferences > Integrations (PanelIntegrations.cpp)
+    if (discordPrefs_.optionsNote) prefs.set("discord_options_note", true);
     if (!uiConfigDeterministic_) {
         Json look = Json::object();
         lookToJson(uiPrefs_, look);
         prefs.set("ui_look", std::move(look));
     }
     prefs.set("new_look_card_done", newLookCardDone_);
-    std::ofstream(fsPath(prefDir_ + "project.json"), std::ios::binary | std::ios::trunc) << prefs.dump(true);
+    prefs.set("quick_tour_done", quickTourDone_);
+    prefs.set("confirm_subdivide", uiPrefs_.confirmSubdivide);
+    prefs.set("confirm_remesh_levels", uiPrefs_.confirmRemeshLevels);
+    Json colours = Json::array(); // the left shelf's recent colours, newest first
+    for (const glm::vec3& c : recentColors_) colours.push(vec3Json(c));
+    prefs.set("recent_colors", std::move(colours));
+    std::string err; // (temp file, then rename: a quit that ends mid-write leaves the last one whole)
+    if (!writeJsonAtomic(prefDir_ + "project.json", prefs, err)) {
+        SDL_Log("%s", err.c_str());
+        status_ = "Recent projects couldn't be saved. " + err;
+    }
+}
+
+void App::rememberPaintColor(const glm::vec3& linear) {
+    // Already the newest: nothing to move or save (each stroke with the same colour lands here).
+    auto same = [&](const glm::vec3& c) { return glm::all(glm::lessThan(glm::abs(c - linear), glm::vec3(0.5f / 255.0f))); };
+    if (!recentColors_.empty() && same(recentColors_.front())) return;
+    recentColors_.erase(std::remove_if(recentColors_.begin(), recentColors_.end(), same), recentColors_.end());
+    recentColors_.insert(recentColors_.begin(), linear);
+    if (recentColors_.size() > kRecentColorsMax) recentColors_.resize(kRecentColorsMax);
+    saveProjectPrefs();
+}
+
+std::string App::aiReplacedPath(int k) const {
+    return prefDir_.empty() ? std::string() : prefDir_ + (k ? "ai-replaced." + std::to_string(k) + ".sfproj" : "ai-replaced.sfproj");
+}
+
+bool App::aiKeepReplacedScene() {
+    if (prefDir_.empty()) return false;
+    std::error_code ec;
+    for (int k = 2; k >= 1; --k) // ai-replaced.sfproj -> .1 -> .2 (the oldest of 3 goes)
+        if (std::filesystem::is_regular_file(fsPath(aiReplacedPath(k - 1)), ec))
+            std::filesystem::rename(fsPath(aiReplacedPath(k - 1)), fsPath(aiReplacedPath(k)), ec);
+    storeProjectSettings();
+    std::string err;
+    if (!saveProject(aiReplacedPath(), doc_, err, /*autosave*/ true)) {
+        SDL_Log("AI-replaced scene not kept: %s", err.c_str());
+        return false;
+    }
+    return true;
+}
+
+void App::recoverAiReplaced() {
+    const std::string path = aiReplacedPath();
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(fsPath(path), ec)) {
+        status_ = tr("No AI-replaced scene to recover");
+        return;
+    }
+    confirmDiscard([this, path] {
+        runCommand("open_project", {{"path", path}});
+        if (doc_.path == path) { // as Restore does with an autosave
+            doc_.path.clear();    // Save asks where to put it
+            doc_.modified = true; // still unsaved work
+            status_ = tr("AI-replaced scene recovered: save it to keep it");
+        }
+    });
 }
 
 void App::rememberRecent(const std::string& path) {
@@ -198,27 +460,81 @@ void App::rememberRecent(const std::string& path) {
     std::string full = utf8(std::filesystem::absolute(fsPath(path), ec).lexically_normal());
     if (ec) full = path;
     if (full == utf8(fsPath(autosavePath(prefDir_)).lexically_normal())) return;
+    if (full == utf8(fsPath(autosavePrevPath(prefDir_)).lexically_normal())) return;
+    for (int k = 0; k < 3; ++k)
+        if (full == utf8(fsPath(aiReplacedPath(k)).lexically_normal())) return;
     recentFiles_ = addRecentFile(std::move(recentFiles_), full);
     saveProjectPrefs();
+}
+
+void App::tickBigMeshTip() {
+    // Not in renders, recordings, demos or benchmarks; UI tests (a demo script) only when they set the threshold
+    // (tests/ui/big_mesh_tip.sfui), so it never sits over another test's clicks.
+    const char* testThreshold = std::getenv("SF_BIG_MESH_TIP_TRIANGLES");
+    const bool uiTest = !options_.uiTest.empty();
+    if (!options_.renderPath.empty() || !options_.recordPath.empty() || (demo_ && !uiTest) ||
+        (uiTest && !(testThreshold && *testThreshold)) || options_.benchmark || proof_)
+        return;
+    // It waits for a quiet moment (no stroke, no card or tour), then shows once.
+    const bool busy = doc_.sculptor.strokeActive() || showWelcome_ || showWhatsNew_ || whatsNewOpen() || supportCardOpen() ||
+                      quickTourOpen_;
+    if (bigMeshTipDue(sceneTrianglesWithMicro(), bigMeshTipTriangles(), bigMeshTipDone_, busy)) {
+        bigMeshTipDone_ = true; // once only, written now: a crash or a forced quit doesn't bring it back
+        bigMeshTipOpen_ = true;
+        saveProjectPrefs();
+        redrawAt_ = double(SDL_GetTicksNS()) * 1e-9; // (a frame to show it, asleep or not)
+    }
+}
+
+// A second launch left a request (core/SingleInstance.h): come to the front and open its file, as if it had been dropped
+// on the window (it asks about unsaved work first). Asleep or awake, a few times a second.
+void App::pollInstanceRequest(float dt) {
+    instancePollTimer_ += dt;
+    if (instancePollTimer_ < 0.2f) return;
+    instancePollTimer_ = 0.0f;
+    if (selfUpdateStage_ == SelfUpdateStage::Restarting) return; // (the new version is starting: a request left now is its to take)
+    if (instanceLockWaiting_) { // an update's restart: the old version closes, then this copy is the one (never blocks, a few checks a second)
+        bool raise = false;
+        const bool got = single_instance::pollWithoutLock(prefDir_, instanceQueuedOpen_, raise); // (a file opened meanwhile is kept for the lock)
+        if (raise && window_) SDL_RaiseWindow(window_);
+        if (got) {
+            instanceLockWaiting_ = false;
+            SDL_Log("single instance: the previous version has closed; this copy holds the lock now");
+            if (!instanceQueuedOpen_.empty()) { // once, as the dropped file it is
+                const std::string path = std::move(instanceQueuedOpen_);
+                instanceQueuedOpen_.clear();
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(fsPath(path), ec) && !capture::isVideoFile(path)) openPathConfirmed(path);
+            }
+        } else if (double(SDL_GetTicksNS()) * 1e-9 - instanceLockSince_ > 30.0 && instanceLockSince_ > 0.0) {
+            SDL_Log("single instance: the previous version still holds the lock after 30 s; waiting (prefs and autosave are not written meanwhile)");
+            instanceLockSince_ = -1.0; // (said once)
+        }
+        return;
+    }
+    if (!single_instance::requestPending(prefDir_)) return;
+    std::string path;
+    if (!single_instance::takeRequest(prefDir_, path)) return;
+    if (window_) {
+        SDL_ShowWindow(window_);
+        SDL_RestoreWindow(window_);
+        SDL_RaiseWindow(window_);
+    }
+    activeUntil_ = std::max(activeUntil_, double(SDL_GetTicksNS()) * 1e-9 + 1.0);
+    std::error_code ec;
+    if (!path.empty() && std::filesystem::is_regular_file(fsPath(path), ec) && !capture::isVideoFile(path)) openPathConfirmed(path);
 }
 
 void App::tickProject(float dt) {
     updateTitle();
     if (!interactive() || prefDir_.empty()) return;
-    // Sculpting time, for the one optional support reminder (Support.h): counted here, kept in project.json.
-    const bool stroking = doc_.sculptor.strokeActive();
-    if (stroking) sculptSeconds_ = addSculptTime(sculptSeconds_, double(dt));
-    if (supportReminderDue(sculptSeconds_, double(SDL_GetTicks()) * 1e-3, stroking, supportReminderDone_)) {
-        supportReminderDone_ = true; // once only
-        supportReminderOpen_ = true;
-        saveProjectPrefs();
-        redrawAt_ = double(SDL_GetTicksNS()) * 1e-9; // (a frame to show it, asleep or not)
-    }
+    pollInstanceRequest(dt);
     if (!doc_.dirty()) {
         autosaveTimer_ = 0.0f;
         if (autosaveWritten_) { // nothing left to recover
             std::error_code ec;
             std::filesystem::remove(fsPath(autosavePath(prefDir_)), ec);
+            std::filesystem::remove(fsPath(recovery::infoPath(autosavePath(prefDir_))), ec);
             autosaveWritten_ = false;
             autosaveRevision_ = ~uint64_t(0);
         }
@@ -229,17 +545,57 @@ void App::tickProject(float dt) {
     // Edits only `modified` tracks (layer weights, Python setters) leave the revision alone, so
     // while it is set autosave every interval rather than trusting an unchanged revision.
     if (autosaveMinutes_ <= 0 || autosaveTimer_ < float(autosaveMinutes_) * 60.0f || doc_.sculptor.strokeActive() ||
+        drag_ == Drag::Tube || // (a tube point drag shows a coarse preview, not the Part)
+        panel_.hiding() ||     // (Make panel's preview holds the Part's faces hidden while a slider is held)
         (revision == autosaveRevision_ && !doc_.modified))
         return;
     autosaveTimer_ = 0.0f;
+    autosaveNow();
+}
+
+// The first autosave of a session never replaces the one a session before it left: that one is kept as
+// autosave.prev.sfproj (a crash, then a start whose Restore prompt was skipped or declined, must not cost the work).
+bool App::autosaveNow() {
+    // (UI tests run as a demo script, so interactive() is false there; they set prefDir_ before it and write the file too.)
+    const bool recording = !options_.renderPath.empty() || !options_.recordPath.empty() || (demo_ && options_.uiTest.empty());
+    if (recording || prefDir_.empty() || !doc_.dirty() || instanceLockWaiting_) return false;
+    const uint64_t revision = doc_.undo.revision() * 1000003u + doc_.splatsVersion;
+    std::error_code ec;
+    if (!autosaveWritten_ && std::filesystem::is_regular_file(fsPath(autosavePath(prefDir_)), ec)) {
+        std::filesystem::rename(fsPath(autosavePath(prefDir_)), fsPath(autosavePrevPath(prefDir_)), ec);
+        std::filesystem::rename(fsPath(recovery::infoPath(autosavePath(prefDir_))), fsPath(recovery::infoPath(autosavePrevPath(prefDir_))), ec);
+    }
+    autosaveTimer_ = 0.0f;
     storeProjectSettings();
     std::string err;
-    if (saveProject(autosavePath(prefDir_), doc_, err)) {
-        autosaveRevision_ = revision;
-        autosaveWritten_ = true;
-        SDL_Log("Autosaved to %s", autosavePath(prefDir_).c_str());
-    } else {
+    if (!saveProject(autosavePath(prefDir_), doc_, err, /*autosave*/ true)) {
         status_ = "Autosave failed: " + err;
+        return false;
+    }
+    autosaveRevision_ = revision;
+    autosaveWritten_ = true;
+    // The project's name rides beside it, so the Welcome back card can say what is saved.
+    std::ofstream(fsPath(recovery::infoPath(autosavePath(prefDir_))), std::ios::binary | std::ios::trunc) << recovery::infoText(autosaveProjectName());
+    SDL_Log("Autosaved to %s", autosavePath(prefDir_).c_str());
+    return true;
+}
+
+// The name the Welcome back card shows for the autosave: the project's file name, else its Part's (never the default "Sculpt").
+std::string App::autosaveProjectName() const {
+    if (!doc_.path.empty()) return utf8(fsPath(doc_.path).stem());
+    const std::string& part = doc_.activePartInfo().name;
+    return part == "Sculpt" ? std::string() : part;
+}
+
+// "Start fresh" kept the old autosave; the next save or a normal quit lets it go (the session's own autosave is the tick's to remove).
+void App::dropKeptAutosave() {
+    if (!recoveryKept_ || prefDir_.empty()) return;
+    recoveryKept_ = false;
+    std::error_code ec;
+    for (const std::string& f : {autosavePrevPath(prefDir_), autosaveWritten_ ? std::string() : autosavePath(prefDir_)}) {
+        if (f.empty()) continue;
+        std::filesystem::remove(fsPath(f), ec);
+        std::filesystem::remove(fsPath(recovery::infoPath(f)), ec);
     }
 }
 
@@ -250,7 +606,14 @@ void App::saveProjectAs(bool forceDialog) {
     }
     std::string suggestion;
     if (!doc_.path.empty()) suggestion = utf8(fsPath(doc_.path).replace_extension(kProjectExtension));
-    SDL_ShowSaveFileDialog(onProjectChosen, &dialogRequests_[int(FileAction::SaveProject)], window_, kProjectFilters, 2,
+    sf::dialogs::saveFile(onProjectChosen, &dialogRequests_[int(FileAction::SaveProject)], window_, kProjectFilters, 2,
+                           suggestion.empty() ? nullptr : suggestion.c_str());
+}
+
+void App::saveVisiblePartsAs() {
+    std::string suggestion;
+    if (!doc_.path.empty()) suggestion = utf8(fsPath(doc_.path).replace_extension().concat("-visible").replace_extension(kProjectExtension));
+    sf::dialogs::saveFile(onProjectChosen, &dialogRequests_[int(FileAction::SaveVisibleParts)], window_, kProjectFilters, 2,
                            suggestion.empty() ? nullptr : suggestion.c_str());
 }
 
@@ -261,6 +624,10 @@ void App::saveProjectTo(const std::string& path) {
         return;
     }
     runCommand("save_project", {{"path", path}});
+    if (lastCommandOk_) {
+        countMemberSave(); // (the 100th save milestone: counted on this computer only)
+        dropKeptAutosave();
+    }
     if (continueAfterSave_) {
         continueAfterSave_ = false;
         auto action = std::move(discardAction_);
@@ -279,23 +646,66 @@ void App::storeProjectSettings() {
     cam.set("pitch", double(camera_.pitch));
     cam.set("roll", double(camera_.roll));
     cam.set("fov_y", double(camera_.fovY));
+    cam.set("shift_x", double(camera_.shift.x));
+    cam.set("shift_y", double(camera_.shift.y));
     s.set("camera", std::move(cam));
+    Json views = Json::array();
+    for (const SavedView& v : savedViews_) {
+        Json o = Json::object();
+        o.set("name", v.name);
+        o.set("target", vec3Json(v.camera.target));
+        o.set("distance", double(v.camera.distance));
+        o.set("yaw", double(v.camera.yaw));
+        o.set("pitch", double(v.camera.pitch));
+        o.set("roll", double(v.camera.roll));
+        o.set("fov_y", double(v.camera.fovY));
+        o.set("ortho", v.camera.ortho);
+        o.set("shift_x", double(v.camera.shift.x));
+        o.set("shift_y", double(v.camera.shift.y));
+        views.push(std::move(o));
+    }
+    s.set("views", std::move(views));
 
     Json render = Json::object();
     render.set("wireframe", renderSettings_.wireframe);
+    render.set("xray", renderSettings_.xray); // (display only: see-through, with its strength)
+    render.set("xray_opacity", double(renderSettings_.xrayOpacity));
     render.set("base_color", vec3Json(renderSettings_.baseColor));
-    render.set("show_polypaint", renderSettings_.showPolypaint);
+    render.set("show_vertexpaint", renderSettings_.showVertexPaint);
     render.set("color_tints_material", renderSettings_.colorTintsMaterial);
     render.set("show_mask", renderSettings_.showMask);
-    render.set("show_polygroups", renderSettings_.showPolygroups);
+    render.set("show_facegroups", renderSettings_.showFaceGroups);
     render.set("show_mesh", renderSettings_.showMesh);
     render.set("show_splats", renderSettings_.showSplats);
     render.set("splat_opacity", double(renderSettings_.splatOpacity));
     render.set("flat_shading", renderSettings_.flatShading);
+    render.set("unlit", renderSettings_.unlit);
     render.set("backface_culling", renderSettings_.backfaceCulling);
     render.set("background", std::string(renderSettings_.gradientBackground ? "gradient" : "flat"));
     render.set("background_color", vec3Json(renderSettings_.backgroundColor));
-    render.set("matcap", renderSettings_.matcap < 0 ? std::string() : std::string(matcapName(renderSettings_.matcap)));
+    {
+        Json light = Json::object(); // the Lit Sphere / studio light (#80)
+        light.set("yaw", double(renderSettings_.lightYaw));
+        light.set("pitch", double(renderSettings_.lightPitch));
+        light.set("intensity", double(renderSettings_.lightIntensity));
+        light.set("ambient", double(renderSettings_.lightAmbient));
+        render.set("light", light);
+    }
+    if (!renderSettings_.lights.empty()) { // the added lights (Material > Light > Lights)
+        Json lights = Json::array();
+        for (const ViewLight& l : renderSettings_.lights) {
+            Json o = Json::object();
+            o.set("role", std::string(viewLightRoleName(l.role)));
+            o.set("yaw", double(l.yaw));
+            o.set("pitch", double(l.pitch));
+            o.set("color", vec3Json(l.color));
+            o.set("intensity", double(l.intensity));
+            o.set("shadows", l.shadows);
+            lights.push(o);
+        }
+        render.set("lights", lights);
+    }
+    render.set("litsphere", renderSettings_.litsphere < 0 ? std::string() : std::string(litsphereName(renderSettings_.litsphere)));
     // Viewport shading (Material > Viewport Shading): Lit Sphere or PBR with its environment.
     {
         const RenderSettings& v = renderSettings_;
@@ -303,6 +713,7 @@ void App::storeProjectSettings() {
         pbr.set("shading", std::string(v.pbr() ? "pbr" : "lit_sphere"));
         pbr.set("environment", environments()[size_t(std::clamp(v.environment, 0, environmentCount() - 1))].id);
         pbr.set("rotation", double(v.environmentRotation));
+        pbr.set("environment_fixed", std::string(v.environmentFixedToView ? "view" : "world"));
         pbr.set("exposure", double(v.exposure));
         pbr.set("tone_map", std::string(toneMapId(v.toneMap)));
         pbr.set("background", v.environmentBackground);
@@ -312,13 +723,13 @@ void App::storeProjectSettings() {
         pbr.set("cavity", double(v.pbrCavity));
         render.set("viewport", std::move(pbr));
     }
-    // A custom MatCap travels inside the project (a PNG attachment), so the project opens with it on any machine.
+    // A custom Lit Sphere travels inside the project (a PNG attachment), so the project opens with it on any machine.
     for (auto it = doc_.projectFiles.begin(); it != doc_.projectFiles.end();)
-        it = it->first.rfind("matcaps/", 0) == 0 ? doc_.projectFiles.erase(it) : std::next(it);
-    if (std::vector<uint8_t> png; isCustomMatcap(renderSettings_.matcap) && encodeMatcapPng(renderSettings_.matcap, png)) {
-        const std::string file = matcapAttachmentName(matcapName(renderSettings_.matcap));
+        it = it->first.rfind("litspheres/", 0) == 0 ? doc_.projectFiles.erase(it) : std::next(it);
+    if (std::vector<uint8_t> png; isCustomLitSphere(renderSettings_.litsphere) && encodeLitSpherePng(renderSettings_.litsphere, png)) {
+        const std::string file = litsphereAttachmentName(litsphereName(renderSettings_.litsphere));
         doc_.projectFiles[file] = std::move(png);
-        render.set("matcap_file", file);
+        render.set("litsphere_file", file);
     }
     s.set("render", std::move(render));
 
@@ -329,12 +740,18 @@ void App::storeProjectSettings() {
     brush.set("smooth_strength", double(smoothStrength_));
     brush.set("smooth_keep_volume", smoothKeepVolume_);
     brush.set("smooth_group_borders", smoothGroupBorders_);
+    if (!accumulate_) brush.set("accumulate", false); // (on is the default: projects stay as they were)
     brush.set("rgb_intensity", double(rgbIntensity_));
+    if (paintBlend_ != 0) brush.set("paint_blend", brushBlendId(paintBlend_));
     brush.set("focal_shift", double(focalShift_));
     brush.set("invert", invertToggle_);
     brush.set("front_faces_only", frontFacesOnly_);
     brush.set("connected_only", uiPrefs_.connectedOnly);
     brush.set("view_falloff", uiPrefs_.viewFalloff);
+    brush.set("surface_distance", uiPrefs_.surfaceDistance);
+    brush.set("contact_facing", uiPrefs_.contactFacing);
+    brush.set("visible_surface_only", uiPrefs_.visibleOnly);
+    brush.set("facing_angle", double(uiPrefs_.facingAngle));
     brush.set("pressure_strength", pressureStrength_);
     brush.set("pressure_size", pressureSize_);
     brush.set("paint_color", vec3Json(doc_.paintColor));
@@ -354,16 +771,23 @@ void App::storeProjectSettings() {
     sym.set("local", symmetry_.local); // around the active Part's centre
     s.set("symmetry", std::move(sym));
 
-    Json gizmo = Json::object(); // Gizmo 3D (Gizmo.cpp): where the pivot is and the options
+    Json gizmo = Json::object(); // Transform gizmo (Gizmo.cpp): where the pivot is and the options
     gizmo.set("pivot", vec3Json(gizmo_.pivot));
     gizmo.set("pivot_placed", gizmo_.pivotPlaced);
     gizmo.set("orient_surface", gizmo_.orientSurface);
+    gizmo.set("poly_local", gizmo_.polyLocal);
     gizmo.set("axis_x", vec3Json(gizmo_.frame[0]));
     gizmo.set("axis_y", vec3Json(gizmo_.frame[1]));
     gizmo.set("use_mask", gizmo_.useMask);
-    gizmo.set("all_subtools", gizmo_.all);
+    gizmo.set("all_parts", gizmo_.all);
+    gizmo.set("folder_parts", gizmo_.folder);
     gizmo.set("falloff", double(gizmo_.falloff));
     s.set("gizmo", std::move(gizmo));
+
+    Json uv = Json::object(); // UV Editor > Pack: the UDIM grid (#135)
+    uv.set("pack_columns", double(uvPackColumns_));
+    uv.set("pack_rows", double(uvPackRows_));
+    s.set("uv_editor", std::move(uv));
 }
 
 // Lenient: anything missing keeps its current value.
@@ -377,21 +801,51 @@ void App::applyProjectSettings() {
         camera_.roll = 0.0f; // projects from before free rotation have none
         readFloat(cam, "roll", camera_.roll);
         readFloat(cam, "fov_y", camera_.fovY);
+        camera_.shift = glm::vec2(0.0f); // projects from before the lens shift have none
+        readFloat(cam, "shift_x", camera_.shift.x);
+        readFloat(cam, "shift_y", camera_.shift.y);
+        camera_.shift = glm::clamp(camera_.shift, glm::vec2(-1.0f), glm::vec2(1.0f));
         camera_.distance = std::max(camera_.distance, 1e-4f);
         camera_.fovY = std::clamp(camera_.fovY, 0.05f, 3.0f);
     }
+    savedViews_.clear();
+    lastSavedView_ = -1;
+    if (const Json& views = s["views"]; views.isArray())
+        for (size_t i = 0; i < views.size(); ++i) {
+            const Json& o = views[i];
+            if (!o.isObject() || !o["name"].isString()) continue;
+            SavedView v{o["name"].asString(), camera_};
+            readVec3(o["target"], v.camera.target);
+            readFloat(o, "distance", v.camera.distance);
+            readFloat(o, "yaw", v.camera.yaw);
+            readFloat(o, "pitch", v.camera.pitch);
+            readFloat(o, "roll", v.camera.roll);
+            readFloat(o, "fov_y", v.camera.fovY);
+            readBool(o, "ortho", v.camera.ortho);
+            v.camera.shift = glm::vec2(0.0f);
+            readFloat(o, "shift_x", v.camera.shift.x);
+            readFloat(o, "shift_y", v.camera.shift.y);
+            v.camera.shift = glm::clamp(v.camera.shift, glm::vec2(-1.0f), glm::vec2(1.0f));
+            v.camera.distance = std::max(v.camera.distance, 1e-4f);
+            v.camera.fovY = std::clamp(v.camera.fovY, 0.05f, 3.0f);
+            savedViews_.push_back(std::move(v));
+        }
     if (const Json& r = s["render"]; r.isObject()) {
         readBool(r, "wireframe", renderSettings_.wireframe);
+        renderSettings_.xray = r["xray"].asBool(false); // (per scene: projects from before it open solid, at the default strength)
+        renderSettings_.xrayOpacity = float(r["xray_opacity"].asNumber(RenderSettings().xrayOpacity));
+        renderSettings_.xrayOpacity = std::clamp(renderSettings_.xrayOpacity, kXrayMinOpacity, 1.0f);
         readVec3(r["base_color"], renderSettings_.baseColor);
-        readBool(r, "show_polypaint", renderSettings_.showPolypaint);
+        readBool(r, "show_vertexpaint", renderSettings_.showVertexPaint);
         readBool(r, "color_tints_material", renderSettings_.colorTintsMaterial);
         readBool(r, "show_mask", renderSettings_.showMask);
-        readBool(r, "show_polygroups", renderSettings_.showPolygroups);
+        readBool(r, "show_facegroups", renderSettings_.showFaceGroups);
         readBool(r, "show_mesh", renderSettings_.showMesh);
         readBool(r, "show_splats", renderSettings_.showSplats);
         readFloat(r, "splat_opacity", renderSettings_.splatOpacity);
         // Projects from before the setting: the preferred shading.
         renderSettings_.flatShading = r["flat_shading"].asBool(uiPrefs_.flatShading);
+        renderSettings_.unlit = r["unlit"].asBool(false); // (projects from before it: shaded)
         renderSettings_.backfaceCulling = r["backface_culling"].asBool(uiPrefs_.backfaceCulling);
         // Viewport shading; projects from before it: Lit Sphere.
         {
@@ -407,6 +861,9 @@ void App::applyProjectSettings() {
             const int env = pbr.isObject() && pbr["environment"].isString() ? findEnvironment(pbr["environment"].asString()) : -1;
             v.environment = env >= 0 ? env : 0;
             v.environmentRotation = num("rotation", defaults.environmentRotation, -360.0f, 360.0f);
+            v.environmentFixedToView = pbr.isObject() && pbr["environment_fixed"].isString()
+                                           ? pbr["environment_fixed"].asString() == "view"
+                                           : defaults.environmentFixedToView;
             v.exposure = num("exposure", defaults.exposure, -10.0f, 10.0f);
             v.toneMap = defaults.toneMap;
             if (pbr.isObject() && pbr["tone_map"].isString()) parseToneMap(pbr["tone_map"].asString(), v.toneMap);
@@ -416,31 +873,66 @@ void App::applyProjectSettings() {
             v.pbrMetallic = num("metallic", defaults.pbrMetallic, 0.0f, 1.0f);
             v.pbrCavity = num("cavity", defaults.pbrCavity, 0.0f, 1.0f);
         }
+        // The light (#80); projects from before it: the material's own.
+        {
+            RenderSettings& v = renderSettings_;
+            const RenderSettings defaults;
+            const Json& light = r["light"];
+            auto num = [&](const char* key, float def, float lo, float hi) {
+                return light.isObject() && light[key].isNumber() ? std::clamp(float(light[key].asNumber()), lo, hi) : def;
+            };
+            v.lightYaw = num("yaw", defaults.lightYaw, -180.0f, 180.0f);
+            v.lightPitch = num("pitch", defaults.lightPitch, -90.0f, 90.0f);
+            v.lightIntensity = num("intensity", defaults.lightIntensity, 0.0f, 3.0f);
+            v.lightAmbient = num("ambient", defaults.lightAmbient, 0.0f, 1.0f);
+        }
+        // The added lights; projects from before them (or without any): none.
+        {
+            std::vector<ViewLight>& lights = renderSettings_.lights;
+            lights.clear();
+            const Json& list = r["lights"];
+            for (size_t i = 0; list.isArray() && i < list.size() && int(lights.size()) < kMaxViewLights; ++i) {
+                const Json& o = list[i];
+                if (!o.isObject()) continue;
+                ViewLight::Role role = ViewLight::Role::Key;
+                if (o["role"].isString()) parseViewLightRole(o["role"].asString(), role);
+                ViewLight l = viewLightPreset(role);
+                l.yaw = std::clamp(float(o["yaw"].asNumber(l.yaw)), -180.0f, 180.0f);
+                l.pitch = std::clamp(float(o["pitch"].asNumber(l.pitch)), -90.0f, 90.0f);
+                readVec3(o["color"], l.color);
+                l.color = glm::clamp(l.color, 0.0f, 1.0f);
+                l.intensity = std::clamp(float(o["intensity"].asNumber(l.intensity)), 0.0f, 3.0f);
+                l.shadows = o["shadows"].asBool(l.shadows);
+                for (const ViewLight& other : lights)
+                    if (other.shadows) l.shadows = false; // (one light casts the shadows)
+                lights.push_back(l);
+            }
+        }
         // The background (#21); projects from before it: the preferred one.
         renderSettings_.gradientBackground =
             r["background"].isString() ? r["background"].asString() != "flat" : uiPrefs_.gradientBackground;
         renderSettings_.backgroundColor = uiPrefs_.backgroundColor;
         readVec3(r["background_color"], renderSettings_.backgroundColor);
         renderSettings_.backgroundColor = glm::clamp(renderSettings_.backgroundColor, 0.0f, 1.0f);
-        // Unknown, empty or missing (projects from before MatCaps): studio lighting, as they were saved.
-        renderSettings_.matcap = -1;
-        const std::string name = r["matcap"].isString() ? r["matcap"].asString() : std::string();
-        for (int i = 0; i < matcapCount(); ++i)
-            if (!name.empty() && name == matcapName(i)) renderSettings_.matcap = i;
-        // A custom MatCap the project carries: the one with the same pixels if this machine has it, else added for
-        // the session (renamed when a different MatCap here already has its name).
-        const auto file = r["matcap_file"].isString() ? doc_.projectFiles.find(r["matcap_file"].asString())
+        // Unknown, empty or missing (projects from before Lit Spheres): studio lighting, as they were saved.
+        renderSettings_.litsphere = -1;
+        const std::string name = r["litsphere"].isString() ? r["litsphere"].asString() : std::string();
+        for (int i = 0; i < litsphereCount(); ++i)
+            if (!name.empty() && name == litsphereName(i)) renderSettings_.litsphere = i;
+        // A custom Lit Sphere the project carries: the one with the same pixels if this machine has it, else added for
+        // the session (renamed when a different Lit Sphere here already has its name).
+        const auto file = r["litsphere_file"].isString() ? doc_.projectFiles.find(legacy::modernize(r["litsphere_file"].asString()))
                                                       : doc_.projectFiles.end();
-        CustomMatcap m;
+        CustomLitSphere m;
         std::string err;
-        if (file != doc_.projectFiles.end() && decodeMatcapImage(file->second.data(), file->second.size(), m, err)) {
-            int index = findMatcapByHash(m.hash);
+        if (file != doc_.projectFiles.end() && decodeLitSphereImage(file->second.data(), file->second.size(), m, err)) {
+            int index = findLitSphereByHash(m.hash);
             if (index < 0) {
                 m.name = name.empty() ? std::string("Lit Sphere") : name;
-                for (int n = 2; findMatcap(m.name) >= 0; ++n) m.name = name + " " + std::to_string(n);
-                index = addCustomMatcap(std::move(m));
+                for (int n = 2; findLitSphere(m.name) >= 0; ++n) m.name = name + " " + std::to_string(n);
+                index = addCustomLitSphere(std::move(m));
             }
-            renderSettings_.matcap = index;
+            renderSettings_.litsphere = index;
         }
     }
     if (const Json& b = s["brush"]; b.isObject()) {
@@ -450,6 +942,7 @@ void App::applyProjectSettings() {
         readFloat(b, "strength", strength_);
         readFloat(b, "smooth_strength", smoothStrength_);
         readFloat(b, "rgb_intensity", rgbIntensity_);
+        if (!parseBrushBlend(b["paint_blend"].asString(), paintBlend_)) paintBlend_ = 0;
         readFloat(b, "focal_shift", focalShift_);
         radiusPx_ = clampDrawSize(radiusPx_);
         strength_ = std::clamp(strength_, 0.0f, 1.0f);
@@ -459,9 +952,16 @@ void App::applyProjectSettings() {
         readBool(b, "invert", invertToggle_);
         readBool(b, "smooth_keep_volume", smoothKeepVolume_);
         readBool(b, "smooth_group_borders", smoothGroupBorders_);
+        accumulate_ = true;
+        readBool(b, "accumulate", accumulate_);
         readBool(b, "front_faces_only", frontFacesOnly_);
         readBool(b, "connected_only", uiPrefs_.connectedOnly);
         readBool(b, "view_falloff", uiPrefs_.viewFalloff);
+        readBool(b, "surface_distance", uiPrefs_.surfaceDistance);
+        readBool(b, "contact_facing", uiPrefs_.contactFacing);
+        readBool(b, "visible_surface_only", uiPrefs_.visibleOnly);
+        readFloat(b, "facing_angle", uiPrefs_.facingAngle);
+        uiPrefs_.facingAngle = std::clamp(uiPrefs_.facingAngle, 30.0f, 180.0f);
         readBool(b, "pressure_strength", pressureStrength_);
         readVec3(b["paint_color"], doc_.paintColor);
         readBool(b, "pressure_size", pressureSize_);
@@ -496,6 +996,7 @@ void App::applyProjectSettings() {
         readVec3(g["pivot"], gizmo_.pivot);
         readBool(g, "pivot_placed", gizmo_.pivotPlaced);
         readBool(g, "orient_surface", gizmo_.orientSurface);
+        readBool(g, "poly_local", gizmo_.polyLocal);
         readVec3(g["axis_x"], x);
         readVec3(g["axis_y"], y);
         if (glm::length(glm::cross(x, y)) > 1e-3f) { // orthonormal again, whatever the file holds
@@ -504,22 +1005,35 @@ void App::applyProjectSettings() {
             gizmo_.frame = glm::mat3(x, glm::cross(z, x), z);
         }
         readBool(g, "use_mask", gizmo_.useMask);
-        readBool(g, "all_subtools", gizmo_.all);
+        readBool(g, "all_parts", gizmo_.all);
+        readBool(g, "folder_parts", gizmo_.folder);
         readFloat(g, "falloff", gizmo_.falloff);
         gizmo_.falloff = std::clamp(gizmo_.falloff, 0.0f, 1.0f);
         if (!gizmo_.pivotPlaced) updateGizmoPivot();
         gizmo_.undoSteps.clear();
         gizmo_.redoSteps.clear();
     }
+    // Projects from before the grid: the preference.
+    const Json& uv = s["uv_editor"];
+    uvPackColumns_ = std::clamp(int(uv["pack_columns"].asNumber(uiPrefs_.uvPackColumns)), 1, 10);
+    uvPackRows_ = std::clamp(int(uv["pack_rows"].asNumber(uiPrefs_.uvPackRows)), 1, 10);
 }
 
 void App::afterCommand(const std::string& name, const Args& args, const CommandResult& r) {
     if (!r.ok) return;
     if (name == "undo" || name == "redo") gizmoAfterUndo(name == "redo");
+    if ((name == "insert_primitive" || name == "insert_mesh") && r.placedCentre && argBool(args, "place_pivot", false)) {
+        const glm::vec3 before = gizmo_.pivot;
+        const glm::mat3 frameBefore = gizmo_.frame;
+        const bool surfaceBefore = gizmo_.orientSurface, placedBefore = gizmo_.pivotPlaced;
+        placeGizmoPivot(doc_.parts[size_t(doc_.activePart)].transform * glm::vec4(*r.placedCentre, 1.0f));
+        rememberGizmoStep(before, frameBefore, surfaceBefore, placedBefore);
+    }
+    if (name == "uv_pack" || name == "uv_unwrap") uvPackGridUsed(args);
     const std::string path = argString(args, "path", doc_.path);
     const bool project = name == "open_project" || (name == "open" && isProjectPath(path));
     if (project) {
-        if (!doc_.projectSettings["camera"].isObject()) camera_.frame(sceneBounds()); // e.g. saved by the CLI
+        if (!doc_.projectSettings["camera"].isObject()) frameView(sceneBounds()); // e.g. saved by the CLI
         applyProjectSettings(); // after runCommand framed the camera, so the saved view wins
     }
     if (project || name == "open" || name == "open_obj" || name == "save_project" || name == "save_obj")
@@ -542,7 +1056,7 @@ void App::requestQuit() {
 
 void App::openPathConfirmed(const std::string& path) {
     // Images go to the Image to 3D panel and brushes into the library: no scene change.
-    std::string ext = fsPath(path).extension().string();
+    std::string ext = utf8(fsPath(path).extension());
     for (auto& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
     if (capture::isVideoFile(path)) { // a phone video of an object: train a splat from it (PanelSplatTrain.cpp)
         runCommand("splat_train", {{"source", path}});
@@ -574,8 +1088,10 @@ void App::drawFileMenuProjectItems() {
     }
     if (ImGui::MenuItem(tr("Save"), "Ctrl+S")) saveProjectAs(false);
     if (ImGui::MenuItem(tr("Save As..."), "Ctrl+Shift+S")) saveProjectAs(true);
+    if (ImGui::MenuItem(tr("Save Visible Parts As..."))) saveVisiblePartsAs();
     ImGui::SetNextItemWidth(120.0f * uiScale_);
-    ImGui::SliderInt(tr("Autosave (min)"), &autosaveMinutes_, 0, 60, autosaveMinutes_ ? "%d" : "off");
+    ImGui::SliderInt(tr("Autosave (min)"), &autosaveMinutes_, 0, 60, tr(autosaveMinutes_ ? "%d" : "off"));
+    ui::PinControl("Autosave (min)");
     if (ImGui::IsItemDeactivatedAfterEdit()) saveProjectPrefs();
 }
 
@@ -586,7 +1102,11 @@ void App::drawProjectPopups() {
         openUnsavedPopup_ = false;
     }
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal(kUnsavedPopup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ui::PushRole(theme::Role::Danger);
+    const bool unsavedOpen = ImGui::BeginPopupModal(kUnsavedPopup, nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ui::PopRole();
+    if (unsavedOpen) {
+        ui::RoleStrip(theme::Role::Danger);
         const std::string name = doc_.path.empty() ? std::string("Untitled") : utf8(fsPath(doc_.path).filename());
         ImGui::Text(tr("Save changes to %s before continuing?"), name.c_str());
         ImGui::TextDisabled("%s", tr("Your changes will be lost if you don't save them."));
@@ -619,47 +1139,37 @@ void App::drawProjectPopups() {
         ImGui::EndPopup();
     }
 
-    if (offerRestore_) {
-        ImGui::OpenPopup(kRestorePopup);
+    if (restoreQuietly_) { // (the iPad: saved on the way to the background, BackgroundRestore.h)
+        restoreQuietly_ = false;
+        restoreAutosave();
+    }
+    if (offerRestore_) { // the "Welcome back" card (PanelRecovery.cpp)
+        std::error_code existsEc;
+        openRecoveryCard(std::filesystem::is_regular_file(fsPath(autosavePath(prefDir_)), existsEc) ? autosavePath(prefDir_)
+                                                                                                   : autosavePrevPath(prefDir_));
         offerRestore_ = false;
     }
     if (showWhatsNew_ && !supportCard_ && !showWelcome_) { // after the membership card, if it showed
-        showWhatsNew();
+        showWhatsNew(whatsNewSince_);
         showWhatsNew_ = false;
     }
     drawUpdateBanner();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal(kRestorePopup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted(tr("SculptForge did not close normally last time."));
-        ImGui::TextUnformatted(tr("Restore the autosaved work?"));
-        if (crashlog::previousCrashed()) {
-            ImGui::Spacing();
-            ImGui::TextDisabled("%s", tr("What happened is in sculptforge-previous.log (Help > Open log folder);"));
-            ImGui::TextDisabled("%s", tr("please attach it if you report the problem."));
-        }
-        ImGui::Spacing();
-        const float w = 110.0f * uiScale_;
-        const std::string autosave = autosavePath(prefDir_);
-        if (ImGui::Button(tr("Restore"), ImVec2(w, 0))) {
-            ImGui::CloseCurrentPopup();
-            runCommand("open_project", {{"path", autosave}});
-            if (doc_.path == autosave) {
-                doc_.path.clear();     // Save asks where to put it
-                doc_.modified = true;  // still unsaved work
-                autosaveWritten_ = true;
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Discard"), ImVec2(w, 0))) {
-            ImGui::CloseCurrentPopup();
-            std::error_code ec;
-            std::filesystem::remove(fsPath(autosave), ec);
-        }
-        ImGui::EndPopup();
-    }
+    drawRecoveryCard(center);
 }
 
 // --- Update check ---
+
+#ifndef SCULPTFORGE_PRERELEASE
+#define SCULPTFORGE_PRERELEASE ""
+#endif
+
+const char* App::appPrerelease() { return SCULPTFORGE_PRERELEASE; }
+std::string App::appFullVersion() {
+    return std::string(SCULPTFORGE_VERSION) + (*SCULPTFORGE_PRERELEASE ? std::string("-") + SCULPTFORGE_PRERELEASE : "");
+}
+std::string App::appVersionLabel() { return versionLabel(SCULPTFORGE_VERSION, SCULPTFORGE_PRERELEASE); }
+// (a developer's build adds the commit it was built at, core/BuildStamp.h)
+ShownVersion App::appShownVersion() { return shownVersion(SCULPTFORGE_VERSION, SCULPTFORGE_PRERELEASE, devCommit()); }
 
 void App::startUpdateCheck(bool manual) {
     if (updateJob_) return; // one at a time
@@ -670,39 +1180,72 @@ void App::startUpdateCheck(bool manual) {
         updateCheckedAt_ = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         saveProjectPrefs();
     }
-    const char* feed = std::getenv("SF_UPDATE_FEED");
-    std::string source = feed && *feed ? feed : kUpdateFeedUrl;
-    // Detached: a slow network never holds up quitting (the job is shared, so it outlives the app if it must).
-    std::thread([job, source] {
-        std::string body;
-        if (source.rfind("https://", 0) == 0 || source.rfind("http://", 0) == 0) {
-            ai::HttpResponse r = ai::httpRequest("GET", source, {"Accept: application/json"}, {}, 15);
-            if (r.status != 200 && source == kUpdateFeedUrl)
-                r = ai::httpRequest("GET", kUpdateFeedMirrorUrl, {"Accept: application/json"}, {}, 15);
-            if (r.status == 200) body = r.body;
-            else job->error = r.status ? "the server answered " + std::to_string(r.status) : (r.error.empty() ? "no connection" : r.error);
-        } else {
-            std::ifstream f(fsPath(source), std::ios::binary);
-            if (f) body.assign(std::istreambuf_iterator<char>(f), {});
-            else job->error = "can't read " + source;
-        }
-        if (job->error.empty()) job->ok = parseUpdateFeed(body, job->info, job->error);
+    // Studio mode: only the studio's own channel, then its mirror (core/StudioProfile.h); else the public feed.
+    std::string fallback;
+    const std::string source = updateFeedSource(studioMode(), std::getenv("SF_UPDATE_FEED"), fallback);
+    if (source.empty()) { // a studio without a channel: nothing to ask
+        job->error = "this studio build has no update channel";
         job->done = true;
-    }).detach();
+        return;
+    }
+    // On a network worker: quitting cancels it and waits for it (2 s at most, ai/HttpWorkers.h).
+    const UpdateChannel channel = updateChannel_;
+    // Member builds only when signed in, never in UI tests (the network) and never in studio mode (its own channel).
+    const std::shared_ptr<MemberAuth> member =
+        memberBuilds_ && options_.uiTest.empty() && !studioMode().active ? memberAuth_ : nullptr;
+    // The featured creator card's feed rides along on the public feed only (never a studio's own channel).
+#ifdef __ANDROID__
+    const bool featuredToo = false; // Android fetches latest.json only (app/AndroidHttp.h)
+#else
+    const bool featuredToo = !studioMode().active && policy::current().updateFeed.empty() && policy::current().updateMirror.empty();
+#endif
+    const std::string featuredDir = prefDir_;
+    const bool started = httpWorkers_.start([job, source, fallback, channel, member, featuredToo, featuredDir] {
+        std::string body;
+        // A URL or a local file (a studio's mirror on a share; UI tests).
+        auto fetch = [&](const std::string& from) { return readFeedText(from, body, job->error); };
+        if (!fetch(source) && !fallback.empty()) fetch(fallback);
+        if (job->error.empty()) job->ok = parseUpdateFeed(body, job->info, job->error, channel);
+        if (featuredToo && !featuredDir.empty()) fetchFeatured(*job, source, fallback, featuredDir);
+        if (member && !ai::httpAborted()) checkMemberBuilds(*member, *job); // (PanelUpdate.cpp)
+        job->done = true;
+    });
+    if (!started) job->error = "quitting", job->done = true;
 }
 
 void App::pollUpdateCheck() {
     if (!updateJob_ || !updateJob_->done) return;
     const std::shared_ptr<UpdateJob> job = std::move(updateJob_);
     updateJob_.reset();
+    if (job->memberSignedOut) { // (the token is already gone from the keychain)
+        memberBuilds_ = false;
+        memberStatus_ = "Your member sign-in has run out: sign in again for member builds.";
+        saveProjectPrefs();
+    } else if (!job->memberError.empty()) {
+        memberStatus_ = "Couldn't check member builds: " + job->memberError;
+    }
+    applyFeaturedJob(*job); // (the featured creator card: kept, or gone when the site can't be reached)
     if (!job->ok) {
         updateStatus_ = "Couldn't check for updates: " + job->error;
         if (job->manual) status_ = updateStatus_;
         return;
     }
     const UpdateInfo& u = job->info;
-    if (compareVersions(u.version, SCULPTFORGE_VERSION) <= 0) {
-        updateStatus_ = "SculptForge " SCULPTFORGE_VERSION " is the newest version";
+    ai::health::set(u.spaceHealth); // the free Spaces' health (ai/SpaceHealth.h): from the feed already fetched, no new request
+    // The feed's "support" block (the card's honest line): kept until the next check, gone when the feed drops it.
+    if (u.support.present || supportCardPrefs_.feed.present) {
+        supportCardPrefs_.feed = u.support;
+        saveProjectPrefs();
+    }
+    // The monthly challenge's results (latest.json's `challenge`): once per challenge, the membership card's moment.
+    if (!u.challengeId.empty() && u.challengeId != supportCardPrefs_.challengeSeen) {
+        supportCardPrefs_.challengeSeen = u.challengeId;
+        challengeTitle_ = u.challengeTitle;
+        saveProjectPrefs();
+        memberMoment(MemberMoment::Challenge);
+    }
+    if (compareVersions(u.version, appFullVersion()) <= 0) {
+        updateStatus_ = "SculptForge " + appVersionLabel() + " is the newest version";
         if (job->manual) status_ = updateStatus_;
         return;
     }
@@ -714,62 +1257,116 @@ void App::pollUpdateCheck() {
 
 void App::drawUpdateBanner() {
     pollUpdateCheck(); // (here, not in tickProject: this runs every frame, UI tests included)
+    tickSelfUpdate();  // (and in run() on the passes that draw nothing: asleep, hidden for a restart)
     if (!updateAvailable_) return;
     const UpdateInfo& u = *updateAvailable_;
-    const CanvasRect c = canvasRect(); // top centre of the 3D view, clear of the shelves
+    const CanvasRect c = wholeCanvasRect(); // top centre of the 3D view, clear of the shelves
     ImGui::SetNextWindowPos(ImVec2(c.x + c.w * 0.5f, c.y + timelineTopInset_ + 12.0f * uiScale_), ImGuiCond_Always,
                             ImVec2(0.5f, 0.0f)); // (below the timeline strip when it is at the top)
     ImGui::SetNextWindowBgAlpha(0.96f);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove;
-    if (ImGui::Begin("##update_banner", nullptr, flags)) {
+    ui::PushRole(theme::Role::New);
+    const bool began = ImGui::Begin("##update_banner", nullptr, flags);
+    ui::PopRole();
+    if (began) {
+        ui::RoleStrip(theme::Role::New);
+        // Above the floating panels (a Preferences window open over the canvas's top would hide its buttons), but
+        // never over a modal dialog.
+        if (!ImGui::GetTopMostPopupModal()) ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
         // Reading size (the guide's 17 px fonts), so the highlights are easy to read over the canvas.
         if (ImFont* title = guide_.bodyBoldFont()) ImGui::PushFont(title);
         ImGui::Text(tr("SculptForge %s is available"), u.version.c_str());
         if (guide_.bodyBoldFont()) ImGui::PopFont();
         if (ImFont* body = guide_.bodyFont()) ImGui::PushFont(body);
         ImGui::SameLine();
-        ImGui::TextDisabled(tr("(you have %s)"), SCULPTFORGE_VERSION);
+        ImGui::TextDisabled(tr("(you have %s)"), appVersionLabel().c_str());
         for (const auto& h : u.highlights) ImGui::BulletText("%s", h.c_str());
-        ImGui::TextDisabled("%s", kFreeReleaseNote); // memberships (Support.h): releases stay free for everyone
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); // wrapped: the sentence is long
+#ifdef __ANDROID__
+        ImGui::TextWrapped("%s", kFreeReleaseNote); // (this is the Android app: no "like SculptForge for Android")
+#else
+        ImGui::TextWrapped("%s %s", kFreeReleaseNote,
+                           kSiteMembershipShown ? tr("Insiders will get each release about two weeks early, starting with SculptForge 2027.") : ""); // (Support.h)
+#endif
+        ImGui::PopStyleColor();
         if (guide_.bodyFont()) ImGui::PopFont();
         ImGui::Spacing();
         bool close = false;
-        if (ImGui::Button(tr("What's new"))) SDL_OpenURL(u.notesUrl.c_str());
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Download"))) {
-            SDL_OpenURL(u.downloadUrl.c_str());
-            close = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Become an Insider"))) openSupportPage();
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Later"))) close = true;
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Skip this version"))) {
-            updateSkipped_ = u.version;
-            saveProjectPrefs();
-            close = true;
+        if (!drawSelfUpdate(u, close)) { // (PanelUpdate.cpp: Update, or the package manager's command)
+            if (ImGui::Button(tr("What's new"))) sf::dialogs::openUrl(u.notesUrl.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Download"))) {
+                sf::dialogs::openUrl(u.downloadUrl.c_str());
+                close = true;
+            }
+            ImGui::SameLine();
+            if (kSiteMembershipShown) {
+                if (ImGui::Button(tr("Become a member"))) openSupportPage("update-banner");
+                ImGui::SameLine();
+            }
+            if (ui::DismissButton(tr("Later"))) close = true;
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Skip this version"))) {
+                updateSkipped_ = u.version;
+                saveProjectPrefs();
+                close = true;
+            }
         }
         if (close) updateAvailable_.reset();
     }
     ImGui::End();
 }
 
+void App::applyUpdatePolicy() {
+    // A studio's policy (core/ManagedPolicy.h "updates") locks these.
+    const policy::Policy& p = policy::current();
+    if (p.updateCheck != policy::Lock::Unset) checkUpdates_ = p.updateCheck == policy::Lock::On;
+    if (!p.updateChannel.empty()) updateChannel_ = p.updateChannel == "preview" ? UpdateChannel::Preview : UpdateChannel::Stable;
+}
+
 void App::drawUpdatesSection() {
 #if SF_UPDATE_CHECK
+    const policy::Policy& managed = policy::current();
+    const bool checkLocked = managed.updateCheck != policy::Lock::Unset, channelLocked = !managed.updateChannel.empty();
+    ImGui::BeginDisabled(checkLocked);
     if (ImGui::Checkbox(tr("Check for updates"), &checkUpdates_)) saveProjectPrefs();
+    ImGui::EndDisabled();
+    if (checkLocked) ui::ManagedBadge();
     ui::HelpText("Check for updates", nullptr,
                  "Once a day at startup, download a small file from the SculptForge website that names the newest "
-                 "version, and show a banner when there is a newer one. Nothing about you or your computer is sent.",
+                 "version, and show a banner when there is a newer one. The welcome window's Featured creator card "
+                 "comes with it (off with this switch). Nothing about you or your computer is sent.",
                  "Preferences > Updates");
+    ImGui::TextUnformatted(tr("Update channel"));
+    int channel = updateChannel_ == UpdateChannel::Preview ? 1 : 0;
+    ImGui::BeginDisabled(channelLocked);
+    ImGui::BeginGroup(); // (both buttons are the one control the help below names)
+    bool changed = ImGui::RadioButton((std::string(tr("Stable")) + "##prefs.update_stable").c_str(), &channel, 0);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton((std::string(tr("Preview (early builds)")) + "##prefs.update_preview").c_str(), &channel, 1);
+    ImGui::EndGroup();
+    ImGui::EndDisabled();
+    if (channelLocked) ui::ManagedBadge();
+    ui::HelpText("Update channel", nullptr,
+                 kSiteMembershipShown ? "Members get early builds here when there are any. Right now this channel gets the same releases as Stable."
+                                      : "Early builds come here when there are any. Right now this channel gets the same releases as Stable.",
+                 "Preferences > Updates");
+    if (changed) {
+        updateChannel_ = channel ? UpdateChannel::Preview : UpdateChannel::Stable;
+        updateSkipped_.clear();
+        saveProjectPrefs();
+    }
 #else
     ImGui::TextWrapped("%s", tr("This build gets its updates from your package manager."));
 #endif
     ui::ActionButton(*this, "help.check_updates", ImVec2(-1, 0));
     if (updateJob_) ImGui::TextDisabled("%s", tr("Checking..."));
     else if (!updateStatus_.empty()) ImGui::TextWrapped("%s", updateStatus_.c_str());
+#if SF_UPDATE_CHECK && !defined(__ANDROID__) // (no GitHub sign-in on Android: its builds come from the download page)
+    drawMemberBuildsSection(); // (PanelUpdate.cpp)
+#endif
 }
 
 } // namespace sf

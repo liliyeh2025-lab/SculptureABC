@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sf {
@@ -39,10 +40,11 @@ struct PressureCurve {
 // What the eraser end or a side button does.
 enum class PenAction {
     None,
-    Invert,     // like holding Alt: brushes subtract (ZBrush Zsub), Alt+drag on the background pans
+    Invert,     // like holding Alt: brushes subtract (Lower), Alt+drag on the background pans
     Smooth,     // like holding Shift: the Smooth brush
     RotateView, // hold the button and move the pen to orbit
     PanView,    // hold the button and move the pen to pan
+    ZoomView,   // hold the button and move the pen to zoom (Preferences > Navigation)
     RightClick, // a right mouse button: drag to orbit on the canvas, context menus in the UI
     EraseMask,  // eraser only: the eraser removes mask (like Ctrl+Alt)
 };
@@ -62,6 +64,21 @@ struct TabletSettings {
     // Mouse mode (#54): the tablet driver is set to move the cursor relatively, like a mouse, so the pen's
     // reported position isn't where the cursor is (PenCursor).
     bool mouseMode = false;
+    // How far the pen turns, pans and zooms the view per pixel, against the mouse's 1 (0.1 - 2). A tablet maps
+    // its whole area onto the screen, so a short pen movement crosses many pixels and the view seemed to spin
+    // (GonzaloHernandez3D, Huion on Windows): turn it down to taste.
+    float viewSpeed = 1.0f;
+    // Classic pen timing (Preferences > Tablet > Troubleshooting details): the pen as in 0.11.15 and before, should
+    // the new timing misbehave with someone's tablet: the stroke moves at a sample's motion without waiting for its
+    // pressure (App::flushPenMotion), and no lost sample is held (PenPressureTracker::holdLostZero).
+    bool classicTiming = false;
+    // Palm rejection (Preferences > Tablet): fingers that land while the pen is near are a resting palm and do
+    // nothing (PalmGuard, core/TouchGesture.h). On for Android and the iPad; a desktop touch screen with a pen opts in.
+#if defined(__ANDROID__) || defined(SF_IOS)
+    bool palmRejection = true;
+#else
+    bool palmRejection = false;
+#endif
 };
 
 Json toJson(const TabletSettings& t);
@@ -76,10 +93,17 @@ void fromJson(const Json& j, TabletSettings& t);
 // A pen without a pressure axis (Windows Ink switched off in the Wacom driver, some old tablets) may still send
 // pressure 0 while touching: after kSilentMotions touching motions without any real pressure the pen counts as
 // pressure-less and draws at full pressure (noPressure) instead of never starting the stroke.
+//
+// A sample that lost its value keeps the last pressure (sample() returns false): never a NaN or infinity, and with
+// holdLostZero (Linux) not a 0 or below while the tip touches after it already pressed. SDL's X11 pens report 0 for a
+// motion whose valuators leave pressure out (an unchanged value, some drivers), and its Wayland pens 0 for a frame
+// that also carries a hover distance; either made a stroke's pressure drop to nothing and back between samples.
 class PenPressureTracker {
 public:
     static constexpr float kContact = 0.002f; // below this the tip is not really pressing
     static constexpr int kSilentMotions = 8;  // touching motions without pressure before the pen counts as without
+
+    bool holdLostZero = false;
 
     void touchDown() {
         sinceDown_ = false;
@@ -89,9 +113,13 @@ public:
         sinceDown_ = false;
         down_ = false;
     }
-    void sample(float pressure);
+    bool sample(float pressure); // false: a lost sample, the last pressure stays
     void motion(); // the pen moved (counts touching motions that brought no pressure)
-    void reset() { *this = PenPressureTracker(); } // another pen or tablet: forget what this one did
+    void reset() { // another pen or tablet: forget what this one did
+        const bool hold = holdLostZero;
+        *this = PenPressureTracker();
+        holdLostZero = hold;
+    }
     float raw() const { return raw_; }
     float pressure() const { return noPressure() ? 1.0f : raw_; } // what brushes get, before the curve
     bool everSampled() const { return everSampled_; } // false: maybe a pen without pressure
@@ -106,6 +134,42 @@ private:
     bool down_ = false;
     bool pressed_ = false;
     int silentMotions_ = 0;
+};
+
+// What Preferences > Tablet > Troubleshooting shows and "Copy details" puts in a bug report: the pen's events as
+// the app saw them (counts since launch), the last pressure and the last stroke's range.
+struct PenDiagnostics {
+    uint64_t proximity = 0, down = 0, up = 0, motion = 0, pressure = 0, otherAxes = 0, buttons = 0;
+    uint64_t lostSamples = 0;     // pressure samples that lost their value (PenPressureTracker::sample)
+    uint64_t strayMouse = 0;      // the system's own mouse events while the pen was in range (ignored)
+    uint64_t penTouchEvents = 0;  // touch events SDL made from the pen (ignored)
+    uint64_t wheel = 0, wheelPenInRange = 0; // mouse-wheel events that reached the view; of them, with a pen in range
+    uint64_t fingers = 0, pinches = 0;       // finger touches (a tablet's touch surface too) and pinch gestures (#216)
+    float lastPressure = -1.0f;   // -1: no pressure sample yet
+    float strokeMin = -1.0f, strokeMax = -1.0f; // the last stroke's raw pressure range (-1: none yet)
+    bool axesAfterMotion = false; // seen: a pen's pressure arrives after its motion (SDL's order on every platform)
+
+    void touchDown() { strokeMin = strokeMax = -1.0f; }
+    void sampled(float p, bool touching);
+};
+
+// The bug-report text: one "name: value" line per fact (SDL version, video driver, package ...), then the counts.
+std::string penReport(const std::vector<std::pair<std::string, std::string>>& facts, const PenDiagnostics& d);
+
+// The pressure a re-pressed stamp uses (Drag Stamp, Slide Stamp: each move undoes the stamp and presses it again):
+// the firmest of the drag so far. A pen's last samples before it lifts fall towards 0 (every tablet does, whether
+// the pressure comes from Windows Ink, Wintab or Linux), and the stamp re-pressed with them went weak or vanished at
+// release (#146); the stamp now ends as the drag showed it.
+class StampPressure {
+public:
+    void reset() { peak_ = 0.0f; }
+    float hold(float pressure) {
+        if (pressure > peak_) peak_ = pressure;
+        return peak_;
+    }
+
+private:
+    float peak_ = 0.0f;
 };
 
 // Tablets plugged in or out while the app runs. SDL has no pen hot-plug events: a new pen is a new SDL_PenID at

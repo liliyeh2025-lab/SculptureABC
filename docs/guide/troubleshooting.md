@@ -1,5 +1,12 @@
 # Troubleshooting: tablets, display, crashes and FAQ
 
+![Ctrl-hover help on a button](images/ctrl-help.jpg)
+
+> **In short:**
+> - Fixes for start-up, graphics, tablet and AI service problems.
+> - Starts with a quick-answers table for the common problems.
+> - Also covers settings locations, resetting the interface and reporting a bug.
+
 This chapter collects fixes for common problems: start-up and graphics errors, tablets, AI service messages,
 ComfyUI errors, the camera notch, first-launch warnings on macOS and Windows, where SculptForge keeps its
 settings, how to reset the interface, and how to report a bug.
@@ -12,10 +19,10 @@ Quick answers:
 | The cursor jumps when the pen touches down | **Edit > Preferences > Tablet > Mouse mode (relative)** |
 | "Windows protected your PC" | **More info**, then **Run anyway** ([First launch warnings](#first-launch-warnings-on-macos-and-windows)) |
 | Text and buttons too small or too large | **Edit > Preferences > Interface > UI scale** ([details](#text-and-buttons-are-too-small-or-too-large)) |
-| Menus or shelves look wrong after an update | **Edit > Preferences > Config > Restore Standard UI** ([Reset the interface](#reset-the-interface)) |
+| Menus or shelves look wrong after an update | **Edit > Preferences > Saving & Layouts > Reset layout and shortcuts** ([Reset the interface](#reset-the-interface)) |
 | Sculpting feels slow | [The viewport is slow](#the-viewport-is-slow) |
 | Lost work after a crash | [Recovering work after a crash](#recovering-work-after-a-crash) |
-| Want the ZBrush layout back | **Edit > Preferences > Interface > Look > Layout > ZBrush-style** |
+| Want the Classic layout back | **Edit > Preferences > Interface > Look > Layout > Classic** |
 
 ## SculptForge doesn't start
 
@@ -28,6 +35,9 @@ old driver, a remote desktop session or a virtual machine without 3D acceleratio
    remote tool that forwards the GPU.
 4. **Linux:** on a machine without a working GPU driver, Mesa's software renderer works (slowly):
    `LIBGL_ALWAYS_SOFTWARE=1 sculptforge`.
+5. **Linux on Apple Silicon (Asahi) and other ARM machines:** use the ARM64 download. The x86_64 one runs
+   there only through the FEX emulator, which stops at once with `<jemalloc>: Unsupported system page size` on
+   16 KiB pages; start it in a 4 KiB-page VM with `muvm -- ./SculptForge-linux-x86_64.AppImage` if you need it.
 
 To see why it stopped, start it from a terminal and read the messages. It prints the OpenGL version and GPU it
 found at start-up (for example `OpenGL 4.6 (Core Profile) Mesa 26.1.8 on ...`), or the error, such as
@@ -60,10 +70,13 @@ documentation** opens links to it).
 - Hide Parts you aren't working on, or **Solo** the active one.
 - A large Gaussian splat capture costs GPU time too: lower the count with **Clean floaters**, or untick
   **Show** in **Render > Gaussian Splats** while you sculpt.
-- On laptops with two GPUs, make sure SculptForge runs on the dedicated one (in the GPU maker's control panel
-  or the operating system's graphics settings).
-- **Edit > Preferences > Performance**: lower **Antialiasing** (or turn it off), keep **Fast Navigation** on, and look
-  at **Last stroke** to see whether brushes or the graphics card take the time. Step down a
+- On laptops with two GPUs, make sure SculptForge runs on the dedicated one. Windows picks it by itself on most
+  machines; to check, start SculptForge from a terminal, or open the log file (see below) and read the
+  `OpenGL ... on ...` line: it names the card that draws. If it names the built-in graphics (Intel UHD, AMD
+  Radeon Graphics), choose **Edit > Preferences > Performance > Graphics card** and restart, or set SculptForge to
+  *High performance* in Windows Settings > System > Display > Graphics (or the GPU maker's control panel).
+- **Edit > Preferences > Performance**: lower **Antialiasing** (or turn it off), try **View resolution** 75% or 50%,
+  keep **Fast Navigation** on, and look at **Last stroke** to see whether brushes or the graphics card take the time. Step down a
   [subdivision level](subdivision-levels.md) for big changes. See [Performance and big meshes](performance.md).
 - A Part missing from the view with "Not enough GPU memory" in the status bar didn't fit on the graphics
   card: hide other Parts or step down a level.
@@ -90,7 +103,10 @@ If no pen is detected or pressure doesn't change:
 - **Windows:** SculptForge reads pressure through Windows Ink, and through the driver's Wintab when Windows Ink is
   off (Wacom Tablet Properties > Mapping > **Use Windows Ink**). If pressure is still missing, switch that option
   and bring the pen back to the tablet. See [Pen tablets on Windows](installing.md#pen-tablets-windows-ink-and-wintab).
-- **Linux:** check that the system sees the pen as a tablet (for example in your desktop's tablet settings).
+- **Linux:** check that the system sees the pen as a tablet (for example in your desktop's tablet settings). If
+  pressure jumps or drops out mid-stroke, open **Edit > Preferences > Tablet > Troubleshooting details**: it shows
+  whether SculptForge runs on Wayland or through XWayland (Video driver), and starting it with
+  `SDL_VIDEO_DRIVER=wayland` uses Wayland directly. **Copy details** gives the lines to paste into a bug report.
 - If the cursor moves but strokes have no pressure, test in another application to see whether the driver
   reports pressure at all.
 - **The active Part changed by itself:** a Part becomes active with **Alt+click** on it (the keyboard's Alt, a
@@ -114,7 +130,7 @@ If no pen is detected or pressure doesn't change:
 | *Hugging Face's free GPU time is used up for now* | The anonymous daily allowance ran out. Add a free token (huggingface.co/settings/tokens, read access) in **HF token** in the Generate 3D window, or set `HF_TOKEN`; or wait for it to refill (about a day); or pick another model |
 | *The Hugging Face Space is asleep or restarting* | The model's demo is starting up. Try again in a minute, or pick another model |
 | Waiting in the queue for a long time | The demos are shared. Try a faster model (Hunyuan3D 2 mini Turbo, Stable Fast 3D) or another time of day |
-| TRELLIS.2 fails without a token | TRELLIS.2 needs a Hugging Face token |
+| TRELLIS.2 fails without a token | TRELLIS.2 needs a Hugging Face PRO token |
 
 ### fal.ai and Meshy
 
@@ -125,17 +141,43 @@ If no pen is detected or pressure doesn't change:
 | *Model or endpoint not found* | Check the fal model id |
 | *Rate limited* | Wait a moment and try again |
 
+### Hyper3D Rodin (direct)
+
+| Message | What to do |
+|---|---|
+| *Add your Hyper3D API key* | It stays off until you add your own key (hyper3d.ai > API dashboard) in the Generate 3D window |
+| *Hyper3D rejected the API key* | Check the key, or create a new one in the API dashboard |
+| *Your Hyper3D plan doesn't include this tier* | Basic API access covers Extreme Low and Low; choose one of those, or upgrade on hyper3d.ai |
+| *Out of credits on your Hyper3D account* | Top up on hyper3d.ai |
+| *Refused the model file* | The result came from somewhere other than Hyper3D's servers, so SculptForge didn't download it. The model isn't lost: it stays in your Hyper3D account (hyper3d.ai dashboard) under the task id in the message. If it keeps happening, [report it](https://github.com/islandmed/SculptForge/issues) |
+
+### Tripo (direct)
+
+| Message | What to do |
+|---|---|
+| *Add your Tripo API key* | It stays off until you add your own key (developers.tripo3d.ai) in the Generate 3D window |
+| *Tripo rejected the API key* | Check the key, or make a new one |
+| *Out of credits on your Tripo account* | Top up with that service; nothing was charged for the failed call |
+| *Tripo is rate limiting* / *Tripo is already running your other generations* | Wait a moment and try again, or make fewer candidates at once |
+| *Tripo retired this model version* | Update SculptForge, or choose another model |
+| *Tripo refused the content* | The picture or description was refused by the provider's content check; you were not charged |
+| *Tripo took longer than 10 minutes* | The task stays in your Tripo account; try again |
+| *Refused the model file* | The result came from somewhere other than Tripo's servers, so SculptForge didn't download it. The model stays in your Tripo account (developers.tripo3d.ai) under the task id in the message |
+| *The free models were not tried* | A paid service was unreachable and you haven't allowed the free Hugging Face models yet: choose one once and press **Allow** |
+| *Switched off* next to a free model | The Space's owner switched it off (the update check says so, once a day): choose another model; Generate already uses the first one that is up |
+
 ### Brush Lab
 
-The default **Free** provider uses a hosted open model with no account. If it is unreachable and Ollama runs
-on your computer, SculptForge uses your local model instead. "Rate limited by the provider" means too many
-requests in a short time: wait a few seconds. For setup of local models, see
-[Brush Lab and sharing brushes](brush-lab.md).
+The default **Free** provider uses a hosted open model with no account. If it is unreachable and Ollama runs on your
+computer, SculptForge uses your local model instead.
+
+"Rate limited by the provider" means too many requests in a short time: wait a few seconds. For setup of local models,
+see [Brush Lab and sharing brushes](brush-lab.md).
 
 ### No connection at all
 
 AI features need internet access (except a local Ollama, LM Studio or ComfyUI). Behind a company proxy or
-firewall, ask IT to allow the service you use: huggingface.co (and `*.hf.space`), fal.ai, meshy.ai, or the
+firewall, ask IT to allow the service you use: huggingface.co (and `*.hf.space`), fal.ai, meshy.ai, api.hyper3d.com (and Hyper3D's file servers), openapi.tripo3d.ai (and `*.tripo3d.com`, `*.tripo3d.ai` for the model file), or the
 Pollinations.ai text endpoint for the free Brush Lab model.
 
 ## ComfyUI errors
@@ -167,23 +209,31 @@ window.
 
 ### Text and buttons are too small or too large
 
-**Edit > Preferences > Interface > UI scale** sets the size (Automatic, 100% to 200%) and applies it at once. Press
-**Store Config** (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>) to keep it for the next start. **Automatic** uses
+**Edit > Preferences > Interface > UI scale** sets the size (a slider from 70% to 300%, or **Automatic**), applies it
+when you let the slider go and keeps it for the next start, per monitor. On a 4K or 5K screen where the system's own
+scaling makes everything too large, go below 100%: the text is built sharp at the small size. **Automatic** uses
 the scale of the monitor the window is on: on Windows that is **Settings > Display > Scale**, per monitor, and the
 interface follows when you drag the window to another monitor. On Linux under X11 it comes from the desktop's
-font DPI (Xft.dpi); if Automatic looks wrong there, pick a size.
+font DPI (Xft.dpi); if Automatic looks wrong there, pick a size. On an Android tablet it is the same
+slider; **Interface size...** in the **Edit** section of the **Edit** menu and the **Interface size** row of **Help > Welcome** go straight to it.
 
-### My layout or shortcuts are gone after a restart
+### My layout is gone after a restart
 
-Like ZBrush, SculptForge never saves the layout on its own. Press **Store Config**
-(<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd>) to keep the current layout, shortcuts and interface
-preferences. See [The interface](interface.md).
+Shortcuts, preferences and the layout (shelves, trays, open palettes) save themselves: the layout a couple of seconds after
+you change it, and again when you quit. If a layout is not what you left, **Restore my saved layout**
+(**Edit > Preferences > Saving & Layouts**) goes back to the one **Save my layout** last kept, and a copy of `ui.json` from
+before each session that changed it is kept as `ui.prev.json` and `ui.prev2.json` in the settings folder (quit, rename one to
+`ui.json`). See [The interface](interface.md#saving-preferences-and-layouts).
 
 ### Reset the interface
 
-- **Edit > Preferences > Config > Restore Standard UI** returns to the built-in layout and default shortcuts. Press
-  **Store Config** afterwards to make it stick.
-- **Restore Custom UI** goes back to what the last Store Config saved.
+- **Every reset asks once and keeps what it replaces as a backup.** Reset the wrong thing? **Edit > Preferences > Saving & Layouts > Undo last reset**
+  puts back the layout, shortcuts, radial menus and panel windows you had, also after a restart.
+- **Edit > Preferences > Saving & Layouts > Reset layout and shortcuts** returns to the built-in layout and default shortcuts. Both
+  save themselves; **Restore my saved layout** still returns to the layout **Save my layout** last kept.
+- **Reset panels and shelves** (same place, or <kbd>F3</kbd> and type "reset panels") restores only the shelves, trays and panels and keeps your shortcuts and preferences. It works whatever state the layout is in. Starting `sculptforge --reset-layout` does it before the window opens.
+- A colour picker, brush tile or slider you dragged off a shelf is listed in the same section with **Put back on the shelf**.
+- **Restore my saved layout** goes back to the layout the last **Save my layout** kept (the layout in use saves itself, so Restore is the way back to the one you marked). With nothing saved it says "Nothing saved yet" and changes nothing.
 - To start completely fresh, quit SculptForge and delete `ui.json` (layout, shortcuts, interface preferences)
   and `imgui.ini` (positions of floating windows such as Brush Lab) from the settings folder below.
 
@@ -202,10 +252,13 @@ SculptForge keeps its settings in one folder per user:
 | Linux | `~/.local/share/SculptForge/SculptForge/` (or `$XDG_DATA_HOME/SculptForge/SculptForge/`) |
 | macOS | `~/Library/Application Support/SculptForge/SculptForge/` |
 | Windows | `%APPDATA%\SculptForge\SculptForge\` (usually `C:\Users\<you>\AppData\Roaming\SculptForge\SculptForge\`) |
+| Portable copy | the `data` folder next to `sculptforge.exe` (see [A portable copy](installing.md#a-portable-copy-a-usb-stick)) |
 
 | File or folder | What it holds |
 |---|---|
-| `ui.json` | Layout, shortcut changes and interface preferences, written by **Store Config** |
+| `ui.json` | Shortcut changes, preferences and the layout (saved as you change them), and the layout **Save my layout** kept |
+| `ui.reset-backup.json` | What the last reset or restore replaced (**Undo last reset** reads it) |
+| `ui.prev.json`, `ui.prev2.json` | Copies of `ui.json` from before the last two sessions that changed the layout |
 | `imgui.ini` | Positions and sizes of floating windows |
 | `ai.json` | AI settings: providers, models, keys, ComfyUI address (readable only by your account) |
 | `project.json` | Recent files and the autosave interval |
@@ -222,7 +275,7 @@ Your **library folder** (projects, tools, alphas, images, splats and snapshots s
 separate: `Documents/SculptForge` by default, changeable in **Edit > Preferences > Library > Library folder**.
 
 > **Tip:** To move settings to another computer, copy `ui.json`, `ai.json` and the `brushes` folder. For a
-> shared layout, use **Edit > Preferences > Config > Save UI...** and **Load UI...** instead.
+> shared layout, use **Edit > Preferences > Saving & Layouts > Export layout file...** and **Import layout file...** instead.
 
 ## The log file
 
@@ -235,34 +288,52 @@ SculptForge writes what it does to `sculptforge.log` in its [settings folder](#w
 | macOS | `~/Library/Application Support/SculptForge/SculptForge/sculptforge.log` |
 | Linux | `~/.local/share/SculptForge/SculptForge/sculptforge.log` |
 
-It holds the version, your system and GPU (the `OpenGL ... on ...` line), warnings and errors, and each command
-you ran. If SculptForge crashes, it ends with lines starting `CRASH:` that say what crashed and what was done
-last. Every start keeps the previous session's log as `sculptforge-previous.log` beside it, so after a crash
-**attach `sculptforge-previous.log` to your report** (the new `sculptforge.log` is the session after it). It holds
-no models and no keys, only command names and messages, which may include file names.
+It holds the version, your system and GPU (the `OpenGL ... on ...` line), warnings and errors, and each command you
+ran. If SculptForge crashes, it ends with lines starting `CRASH:`: one plain `CRASH: summary:` line (what stopped it, the
+last thing it did, your graphics card and driver, the memory in use) and the same as separate fields, then the stack.
+The [Welcome back card](#recovering-work-after-a-crash) after a crash shows those under **Details**.
+
+Every start keeps the previous session's log as `sculptforge-previous.log` beside it, so after a crash
+**attach `sculptforge-previous.log` to your report** (the new `sculptforge.log` is the session after it). It holds no
+models and no keys, only command names and messages, which may include file names.
+
+### A performance trace
+
+When SculptForge gets slow, **Help > Record a performance trace** shows where the time goes. Turn it on, do what feels
+slow (the stroke, the orbit, the remesh), then choose it again to stop.
+
+`sculptforge-trace.log` beside the log then lists every frame that took longer than 33 ms with its parts (events,
+dabs, interface, GPU uploads, drawing, GPU time), each stroke's timings, commands that held up the frames, background
+jobs starting and ending, the mesh size and levels, and on its first line your GPU, driver and CPU.
+**Attach it to your report.** It is off by default and costs nothing when off; it stays small (2 MB, then the older
+lines move to `sculptforge-trace-previous.log`) and never leaves your computer.
 
 ## Recovering work after a crash
 
 SculptForge autosaves unsaved work every 5 minutes by default (**Edit > Preferences > Autosave**, 0 turns it off).
-After a crash, the next start asks "SculptForge did not close normally last time. Restore the autosaved
-work?". **Restore** opens it as unsaved work (save it under a name); **Discard** deletes it. See
-[Projects, autosave and snapshots](projects.md). The dialog also points to the crashed session's
-[log file](#the-log-file).
+After a crash, the next start opens a **Welcome back** card: what happened in plain words, what was saved (the
+project's name, when, and a small picture of it), and two choices.
+
+- **Restore my work** (or Enter) opens it as unsaved work: save it under a name.
+- **Start fresh** (or Esc) starts with an empty scene and keeps the autosave until you next save or quit, so nothing is lost.
+
+Under the buttons, **Details** shows what the crashed session's log says: the version, your graphics card and driver,
+the memory in use, and the last thing SculptForge did. **Show log folder** and **Copy log** put the
+[log file](#the-log-file) where you can attach it, and **Report it** and **Ask on Discord** open the issue tracker or the
+chat in your browser. Nothing is sent anywhere: the card never uploads a log or a report. See [Projects, autosave and
+snapshots](projects.md).
 
 ## Frequently asked questions
 
-**Can SculptForge open ZBrush files (.ZTL, .ZPR)?**
-Not directly: they are proprietary and undocumented. Convert ZTools once in ZBrush with the free
-**SculptForge ZTL Export** plug-in, then open the `.ZTL` in SculptForge (see
-[Coming from ZBrush](coming-from-zbrush.md#bring-your-ztools-over)). Or use Send to ZBrush, or export OBJ or FBX from ZBrush
-(see [Exporting, Send to Unreal and ZBrush](exporting.md#exchange-models-with-zbrush-send-to-zbrush)). `.ZPR` projects can't be
-converted; open their ZTools instead.
+**Can SculptForge open another sculpting app's own project files?**
+Not directly: those formats are proprietary and undocumented. Export OBJ or FBX from that app, or use the
+[Bridge](exporting.md#exchange-models-through-the-bridge).
 
-**Does it have subdivision levels, DynaMesh, ZRemesher or UVs?**
-Voxel remesh works like DynaMesh, **Quad Remesh** like ZRemesher (with **Project All** to bring the detail back; see
-[Quad retopology](retopology.md)), **Auto UV** unwraps any model, and Divide adds subdivision levels you can
+**Does it have subdivision levels, voxel remesh, quad remesh or UVs?**
+Yes: **Voxel Remesh**, **Quad Remesh** (with **Project Detail** to bring the detail back; see
+[Quad retopology](retopology.md)), **Auto UV** unwraps any model, and Add Level adds subdivision levels you can
 step up and down (see [Subdivision levels](subdivision-levels.md)). **Dynamic** on the top shelf is dynamic
-topology, like Sculptris Pro (see [Dynamic topology](dynamic-topology.md)).
+topology, like dynamic topology (see [Dynamic topology](dynamic-topology.md)).
 
 **Is it really free? Can I sell what I make?**
 Yes and yes. SculptForge is GPL-3.0-or-later free software; the licence covers the program, not your models.
@@ -291,6 +362,7 @@ good report includes:
    as script** and paste it into the report. It often reproduces the problem exactly.
 5. **After a crash, the log**: `sculptforge-previous.log` from **Help > Open log folder** (see
    [The log file](#the-log-file)).
+   **When it is slow**, a [performance trace](#a-performance-trace) of the slowdown.
 6. **A file** if the problem is with a particular model (a small `.sfproj` or the original file), and a
    screenshot for display problems.
 

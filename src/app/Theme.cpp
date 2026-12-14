@@ -5,7 +5,10 @@
 #include "app/LookSchemes.h"
 #include "app/Ui.h"
 
+#include <IconsLucide.h>
+
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace sf::theme {
@@ -13,7 +16,7 @@ namespace sf::theme {
 void applyStyle() {
     ImGui::StyleColorsDark();
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 0.0f; // shells; floating windows keep square corners too, like ZBrush
+    s.WindowRounding = 0.0f; // shells; floating windows keep square corners too, 
     s.ChildRounding = 0.0f;
     s.PopupRounding = 6.0f;
     s.FrameRounding = 3.0f;
@@ -38,9 +41,10 @@ void applyStyle() {
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text] = text;
     c[ImGuiCol_TextDisabled] = textDim;
-    c[ImGuiCol_WindowBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 0.98f);
+    // Opaque: text behind a window, menu or tooltip showed through at 200% (overlays on the 3D view set their own alpha).
+    c[ImGuiCol_WindowBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 1.0f);
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 0.98f);
+    c[ImGuiCol_PopupBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 1.0f);
     c[ImGuiCol_Border] = rgb(0x3c3c3c, 0.9f);
     c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_FrameBg] = frame;
@@ -82,7 +86,7 @@ void applyStyle() {
     c[ImGuiCol_TableBorderLight] = rgb(0x333333);
     c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_TableRowBgAlt] = rgb(0xffffff, 0.025f);
-    c[ImGuiCol_TextSelectedBg] = rgb(0xf0882e, 0.30f);
+    c[ImGuiCol_TextSelectedBg] = look.monochrome ? ImVec4(accent.x, accent.y, accent.z, 0.30f) : rgb(0xf0882e, 0.30f);
     c[ImGuiCol_DragDropTarget] = accentHover;
     c[ImGuiCol_NavCursor] = ImVec4(0, 0, 0, 0); // the keyboard focus gets the hover ring instead (ui::DrawHover)
     c[ImGuiCol_ModalWindowDimBg] = rgb(0x000000, 0.45f);
@@ -111,6 +115,54 @@ ImVec4 mixc(const ImVec4& a, const ImVec4& b, float t, float alpha = 1.0f) {
 }
 
 ImVec4 g_gradCentre(0.217f, 0.217f, 0.217f, 1.0f), g_gradEdge(0.109f, 0.109f, 0.109f, 1.0f);
+
+float linear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+float luminance(const ImVec4& c) { return 0.2126f * linear(c.x) + 0.7152f * linear(c.y) + 0.0722f * linear(c.z); }
+float contrast(const ImVec4& a, const ImVec4& b) {
+    const float la = luminance(a), lb = luminance(b);
+    return (std::max(la, lb) + 0.05f) / (std::min(la, lb) + 0.05f);
+}
+// `c`, moved towards `toward` (the text colour) only as far as it takes to reach `ratio` on `bg`.
+ImVec4 readable(const ImVec4& c, const ImVec4& bg, const ImVec4& toward, float ratio) {
+    for (int i = 0; i <= 20; ++i) {
+        const ImVec4 m = mixc(c, toward, float(i) / 20.0f);
+        if (contrast(m, bg) >= ratio) return m;
+    }
+    return toward;
+}
+
+// The pop-up roles in the current look (Theme.h Role): fixed hues, so a tip reads as a tip in every scheme, with the
+// scheme's own yellow and red for warnings and deletes; Phosphor and Blueprint keep their one-ink screens by mixing
+// the hues halfway into their accent. Then each is nudged until it reads on the lifted surface.
+void setRoles(const ImVec4& yellow, const ImVec4& red, bool mono, float monoMix = 0.5f) {
+    // The surface the roles are measured on: one step lighter than the panels (Ui.cpp PushRole lifts it and its buttons).
+    const bool light = luminance(panelBg) > 0.4f;
+    popupLift = light ? 0.5f : 0.05f;
+    popupBg = mixc(panelBg, ImVec4(1, 1, 1, 1), popupLift);
+    const ImVec4 hues[] = {rgb(0x4d9de0), rgb(0x2fb5a5), brand, yellow, red};
+    for (int r = 0; r < int(Role::Count); ++r) {
+        const ImVec4 hue = mono && r != int(Role::Danger) ? mixc(hues[r], accent, monoMix) : hues[r];
+        roleEdge[r] = readable(hue, popupBg, textBright, 3.0f);
+        roleInk[r] = readable(mixc(hue, textBright, 0.25f), popupBg, textBright, 4.5f);
+    }
+}
+
+float contrastOf(const ImVec4& a, const ImVec4& b) {
+    const float x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + 0.05f) / (std::min(x, y) + 0.05f);
+}
+
+// The label colour for a button fill and its hover: the look's own ink if it reads 4.5:1 (WCAG AA) on both, else
+// near-black or white, whichever reads better (some accents are light, some dark; white on the orange was 2.5:1).
+ImVec4 inkOnFills(const ImVec4& preferred, const ImVec4& fill, const ImVec4& hover) {
+    auto worst = [&](const ImVec4& ink) { return std::min(contrastOf(ink, fill), contrastOf(ink, hover)); };
+    ImVec4 best = preferred;
+    for (const ImVec4& c : {preferred, rgb(0x101010), rgb(0xffffff), rgb(0x000000)}) {
+        if (worst(c) >= 4.5f) return c;
+        if (worst(c) > worst(best)) best = c;
+    }
+    return best; // (pure black or white always reaches 4.5:1 on one fill; two very different fills may not)
+}
 
 void syncUiColors() {
     ui::color::accent = u32(accent);
@@ -141,11 +193,15 @@ void setTokens(const looks::Palette& p, looks::LookId id) {
     buttonHover = s1;
     buttonPressed = s2;
     accent = ac;
-    accentHover = mixc(ac, p.light ? rgb(0x000000) : rgb(0xffffff), 0.18f);
+    // (A near-white accent, Monochrome's, can only get darker on hover.)
+    accentHover = mixc(ac, p.light || luminance(ac) > 0.85f ? rgb(0x000000) : rgb(0xffffff), 0.18f);
     toggleOff = mixc(mantle, s0, 0.6f);
     toggleOffHover = s0;
-    toggleOn = s1;
-    toggleOnHover = s2;
+    // On: a fill tinted with the accent, not just one surface step up (a review couldn't tell on from off).
+    // (A near-white accent tints less: its label has to stay 5:1 on the fill.)
+    const bool pale = luminance(ac) > 0.85f;
+    toggleOn = mixc(s1, ac, p.light ? 0.28f : pale ? 0.16f : 0.32f);
+    toggleOnHover = mixc(s2, ac, p.light ? 0.34f : pale ? 0.17f : 0.38f);
     trough = mixc(mantle, s0, 0.7f);
     selection = mixc(s0, s1, 0.7f);
     selectionActive = s2;
@@ -158,7 +214,7 @@ void setTokens(const looks::Palette& p, looks::LookId id) {
     textBright = br;
     textOff = sub;
     textDim = mixc(ov, sub, 0.25f);
-    textOnAccent = p.light ? rgb(0xffffff) : crust;
+    textOnAccent = inkOnFills(p.light ? rgb(0xffffff) : crust, accent, accentHover);
     textHover = br;
     border = crust;
     danger = rgb(p.red);
@@ -179,13 +235,16 @@ void applyLook(const LookSettings& settings, std::string* status) {
                                                                                          : looks::LookId::Classic;
     look = LookStyle{};
     look.id = int(id);
+    look.custom = settings.custom;
     // (The hover rings follow Outlines in every look: Classic has no panel borders, but a calm hover all the same.)
     look.outlines = std::clamp(settings.outlines, 0, 2);
     look.outlineOpacity = std::clamp(settings.outlineOpacity, 0.0f, 1.0f);
-    if (id == looks::LookId::Classic) {
+    rolePopups = settings.rolePopups;
+    if (id == looks::LookId::Classic && !settings.custom) {
         for (size_t i = 0; i < std::size(kTokens); ++i) *kTokens[i] = classic[i];
         g_gradCentre = ImVec4(0.217f, 0.217f, 0.217f, 1.0f);
         g_gradEdge = ImVec4(0.109f, 0.109f, 0.109f, 1.0f);
+        setRoles(rgb(0xe0a830), danger, false);
         applyStyle();
         syncUiColors();
         return;
@@ -218,7 +277,7 @@ void applyLook(const LookSettings& settings, std::string* status) {
         look.headers = LookStyle::Headers::Ascii;
         look.upperHeaders = true;
         look.scanlines = look.glow = settings.effects;
-    } else {
+    } else if (id == looks::LookId::Blueprint) {
         palette = looks::blueprintPalette();
         look.tiled = true;
         look.gap = 6.0f;
@@ -228,6 +287,9 @@ void applyLook(const LookSettings& settings, std::string* status) {
         look.headers = LookStyle::Headers::Grid;
         look.upperHeaders = true;
     }
+    // Custom colours replace the scheme's colours in every look; the look keeps its shape (Classic stays untiled).
+    const bool custom = settings.custom;
+    if (custom) palette = looks::customPalette(settings.customColours);
     for (size_t i = 0; i < std::size(kTokens); ++i) *kTokens[i] = classic[i];
     setTokens(palette, id);
     // Outlines: on keeps the scheme's borders, subtle fades them most of the way into the panels, off hides them.
@@ -238,16 +300,23 @@ void applyLook(const LookSettings& settings, std::string* status) {
     const float opacity = std::clamp(settings.outlineOpacity, 0.0f, 1.0f);
     tileBorder = look.outlines == 0 ? panelBg : mixc(panelBg, strong, (look.outlines == 1 ? 0.4f : 1.0f) * opacity);
     focusBorder = look.outlines == 2 ? mixc(tileBorder, textDim, 0.35f * opacity) : tileBorder;
+    // Monochrome has no hue to mix into: the roles go fully grey and keep only their icons (and red for Danger).
+    const bool monochrome = id == looks::LookId::ForgeTerminal && !settings.matchOmarchy && !custom && settings.scheme == "monochrome";
+    look.monochrome = monochrome;
+    setRoles(rgb(palette.yellow), rgb(palette.red), id == looks::LookId::Phosphor || id == looks::LookId::Blueprint || monochrome,
+             monochrome ? 1.0f : 0.5f);
     applyStyle();
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = s.ChildRounding = s.PopupRounding = s.FrameRounding = s.GrabRounding = s.TabRounding = 0.0f;
-    s.ScrollbarRounding = 0.0f;
-    s.ScrollbarSize = 8.0f;
-    s.WindowBorderSize = s.PopupBorderSize = 1.0f;
+    if (look.tiled) {
+        s.WindowRounding = s.ChildRounding = s.PopupRounding = s.FrameRounding = s.GrabRounding = s.TabRounding = 0.0f;
+        s.ScrollbarRounding = 0.0f;
+        s.ScrollbarSize = 8.0f;
+        s.WindowBorderSize = s.PopupBorderSize = 1.0f;
+    }
     ImVec4* c = s.Colors;
     const ImVec4 s1 = rgb(palette.surface1), s2 = rgb(palette.surface2);
-    c[ImGuiCol_WindowBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 0.99f);
-    c[ImGuiCol_PopupBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 0.99f);
+    c[ImGuiCol_WindowBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 1.0f); // opaque, as in Classic
+    c[ImGuiCol_PopupBg] = ImVec4(panelBg.x, panelBg.y, panelBg.z, 1.0f);
     c[ImGuiCol_Border] = look.outlines == 0 ? mixc(panelBg, strong, 0.3f) : tileBorder; // (popups keep an edge)
     c[ImGuiCol_FrameBgActive] = s1;
     c[ImGuiCol_TitleBgActive] = s1;
@@ -261,8 +330,31 @@ void applyLook(const LookSettings& settings, std::string* status) {
     c[ImGuiCol_TableBorderStrong] = s1;
     c[ImGuiCol_TableBorderLight] = mixc(rgb(palette.surface0), s1, 0.5f);
     c[ImGuiCol_TableRowBgAlt] = ImVec4(text.x, text.y, text.z, 0.03f);
-    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.30f);
+    c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, luminance(accent) > 0.85f ? 0.22f : 0.30f); // text stays 4.5:1 on it
     syncUiColors();
+}
+
+ImVec4 readableOn(const ImVec4& c, const ImVec4& bg, const ImVec4& toward, float ratio) { return readable(c, bg, toward, ratio); }
+
+float contrastRatio(const ImVec4& a, const ImVec4& b) { return contrast(a, b); }
+
+ImVec4 textOnFills(const ImVec4& a, const ImVec4& b) {
+    const ImVec4 dark = rgb(0x101010), light = rgb(0xffffff);
+    const float onDark = std::min(contrast(dark, a), contrast(dark, b)), onLight = std::min(contrast(light, a), contrast(light, b));
+    return onDark >= onLight ? dark : light;
+}
+
+ImVec4 labelOnFill(const ImVec4& fill) { return inkOnFills(textOnAccent, fill, fill); }
+
+const char* roleIcon(Role r) {
+    switch (r) {
+    case Role::Info: return ICON_LC_LIGHTBULB;
+    case Role::Learn: return ICON_LC_GRADUATION_CAP;
+    case Role::New: return ICON_LC_SPARKLES;
+    case Role::Warning: return ICON_LC_TRIANGLE_ALERT;
+    case Role::Danger: return ICON_LC_OCTAGON_ALERT;
+    default: return "";
+    }
 }
 
 void lookViewportGradient(ImVec4& centre, ImVec4& edge) {

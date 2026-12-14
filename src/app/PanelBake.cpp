@@ -1,16 +1,18 @@
 // SculptForge - open source digital sculpting
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Bake sub-palette (Tool palette): bakes maps from a high-poly source (one SubTool, or every visible one but
-// the active) onto the active SubTool's UVs (core/Bake.h): tangent-space normal, object-space normal,
+// Bake sub-palette (Tool palette): bakes maps from a high-poly source (one Part, or every visible one but
+// the active) onto the active Part's UVs (core/Bake.h): tangent-space normal, object-space normal,
 // displacement, AO, cavity and colour, at 1K-8K with ray distances, anti-aliasing and padding. The bake runs
 // on a worker thread on copies of the meshes, with progress and Cancel, and writes PNGs (and a float EXR for
 // displacement) into the output folder. The tangent-space normal map then shows on the low-poly in the viewport
 // (the Renderer's normal map shader), so people can check it next to the high-poly. A bake run from the
 // console or a script (the bake command) shows its normal map too.
 #include "app/App.h"
+#include "app/NativeDialog.h"
 #include "app/Demo.h"
 #include "app/Ui.h"
+#include "app/TextureSizeCombo.h"
 
 #include "core/Bake.h"
 #include "core/Micro.h"
@@ -31,8 +33,8 @@ namespace sf {
 namespace {
 
 constexpr const char* kPath = "Tool > Bake";
-constexpr int kSizes[] = {1024, 2048, 4096, 8192};
-constexpr const char* kSizeLabels[] = {"1K", "2K", "4K", "8K"};
+constexpr const int* kSizes = ui::kTextureSizes; // 1K, 2K, 4K, 8K, 16K (opt-in)
+constexpr int kLastSize = ui::kTextureSizeCount - 1;
 
 std::string utf8(const std::filesystem::path& p) {
     const std::u8string s = p.u8string();
@@ -79,7 +81,7 @@ bool sliderInt(const char* id, int* v, int lo, int hi, const char* format) {
 struct BakeUiState {
     BakeSettings settings;
     int sizeChoice = 1;          // 2K
-    uint32_t source = 0;         // SubTool id to bake from; 0 = every visible SubTool but the active one
+    uint32_t source = 0;         // Part id to bake from; 0 = every visible Part but the active one
     int levelSource = 0;         // 1: the active Part's top subdivision level onto its lowest, 2: its micro level
     char folder[1024] = "";      // empty = beside the last export / the project / <library>/Bakes
     bool exr = true;
@@ -93,7 +95,7 @@ struct BakeUiState {
         std::shared_ptr<BakeResult> result;
         std::shared_ptr<std::string> error;
         std::shared_ptr<std::vector<std::string>> files;
-        uint32_t subtool = 0;
+        uint32_t part = 0;
         size_t triangles = 0;
         std::string folder;
         bool preview = true; // the bake is of the active Part as it is (no other level, no UDIM tiles)
@@ -101,9 +103,9 @@ struct BakeUiState {
     };
     std::unique_ptr<Job> job;
 
-    // The last bake, shown on its SubTool while the mesh keeps its triangles and UVs.
+    // The last bake, shown on its Part while the mesh keeps its triangles and UVs.
     std::shared_ptr<const BakeResult> result;
-    uint32_t subtool = 0;
+    uint32_t part = 0;
     size_t triangles = 0;
     uint64_t uvKey = 0;
     const void* uvData = nullptr; // the UV array last checked against uvKey
@@ -115,7 +117,7 @@ struct BakeUiState {
     void show(uint32_t id, const Mesh& mesh, std::shared_ptr<const BakeResult> r, std::vector<std::string> written,
               std::string where) {
         result = std::move(r);
-        subtool = id;
+        part = id;
         triangles = mesh.triangleCount();
         uvKey = uvHash(mesh);
         uvData = mesh.uvs.data();
@@ -150,10 +152,10 @@ void SDLCALL onBakeFolder(void*, const char* const* files, int) {
 } // namespace
 
 const NormalMapView* App::bakeNormalMap(uint32_t id, const Mesh& mesh) {
-    if (!bake_ || !bake_->preview || !bake_->result || bake_->subtool != id || !bake_->view.serial) return nullptr;
+    if (!bake_ || !bake_->preview || !bake_->result || bake_->part != id || !bake_->view.serial) return nullptr;
     BakeUiState& b = *bake_;
     if (mesh.triangleCount() != b.triangles || mesh.uvs.size() != b.result->tangents.size()) return nullptr;
-    if (mesh.uvs.data() != b.uvData) { // the UV array moved (undo, a SubTool switch): same UVs?
+    if (mesh.uvs.data() != b.uvData) { // the UV array moved (undo, a Part switch): same UVs?
         if (uvHash(mesh) != b.uvKey) return nullptr;
         b.uvData = mesh.uvs.data();
     }
@@ -164,10 +166,10 @@ bool App::bakeBusy() const { return bake_ && bake_->job; }
 
 std::string App::bakedNormalMapFile(bool& directX) {
     if (!bake_ || !bake_->result || !bake_->view.serial) return {};
-    for (int i = 0; i < doc_.subtoolCount(); ++i) {
-        const SubTool& st = doc_.subtools[size_t(i)];
-        if (st.id != bake_->subtool || !st.visible) continue;
-        const Mesh& m = doc_.subtoolMesh(i);
+    for (int i = 0; i < doc_.partCount(); ++i) {
+        const Part& st = doc_.parts[size_t(i)];
+        if (st.id != bake_->part || !st.visible) continue;
+        const Mesh& m = doc_.partMesh(i);
         if (m.triangleCount() != bake_->triangles || uvHash(m) != bake_->uvKey) return {};
         for (const std::string& f : bake_->files) {
             const std::string suffix = "_normal.png";
@@ -191,7 +193,7 @@ double App::bakeTestValue(const std::string& name) {
     }
     if (name == "bake_size") return b && b->result ? double(b->result->width) : 0.0;
     if (name == "bake_files") return b ? double(b->files.size()) : 0.0;
-    if (name == "normal_map_preview") return bakeNormalMap(doc_.activeSubtoolInfo().id, displayedMesh()) ? 1.0 : 0.0;
+    if (name == "normal_map_preview") return bakeNormalMap(doc_.activePartInfo().id, displayedMesh()) ? 1.0 : 0.0;
     return std::numeric_limits<double>::quiet_NaN();
 }
 
@@ -213,11 +215,21 @@ void App::registerBakeUiActions() {
         actions_.add(std::move(a));
     };
     add("bake.run", "Bake", [this] { startBake(); }, nullptr,
-        [this] { return !bake_->job && doc_.mesh.hasUvs() && (doc_.subtoolCount() > 1 || bake_->levelSource); },
+        [this] { return !bake_->job && doc_.mesh.hasUvs() && (doc_.partCount() > 1 || bake_->levelSource); },
         "Bake the chosen maps from the source Part(s), or this Part's own top subdivision or micro level, onto its "
         "UVs, in the background. Maps are saved as PNGs (displacement also as a 32-bit EXR, position as a 16-bit PNG) "
         "in the output folder, one set per UDIM tile when the UVs use them, and the normal map shows on the model.",
         "bake");
+    add("bake.again_suggested", "Bake Again with Suggested Distance", [this] {
+            const BakeResult& r = *bake_->result;
+            bake_->settings.autoDistance = false;
+            bake_->frontPct = std::clamp(100.0f * r.suggestFront / r.diagonal, 0.1f, 20.0f);
+            bake_->rearPct = std::clamp(100.0f * r.suggestRear / r.diagonal, 0.1f, 20.0f);
+            startBake();
+        },
+        nullptr, [this] { return !bake_->job && bake_->result && bake_->result->hasSuggestion() && bake_->result->diagonal > 0.0f; },
+        "Some texels of the last bake found no surface because the search distance was too short. Turn Auto distance "
+        "off, set Front and Rear to the distances that reach the high-poly for them, and bake again.");
     add("bake.cancel", "Cancel Bake", [this] {
             if (bake_->job) bake_->job->cancel->store(true);
         },
@@ -228,18 +240,18 @@ void App::registerBakeUiActions() {
         "tangents a game engine uses), to check it against the high-poly. Turn it off to see the bare low-poly.");
     add("bake.open_folder", "Open Folder", [this] {
             const std::string& dir = bake_->writtenFolder;
-            if (!dir.empty() && !SDL_OpenURL(fileUrl(dir).c_str())) status_ = "Couldn't open " + dir + ": " + SDL_GetError();
+            if (!dir.empty() && !sf::dialogs::openUrl(fileUrl(dir).c_str())) status_ = "Couldn't open " + dir + ": " + SDL_GetError();
         },
         nullptr, [this] { return !bake_->writtenFolder.empty(); }, "Open the folder the last bake wrote its maps to.");
     add("bake.choose_folder", "Output Folder...",
-        [this] { SDL_ShowOpenFolderDialog(onBakeFolder, nullptr, window_, nullptr, false); }, nullptr, nullptr,
+        [this] { sf::dialogs::openFolder(onBakeFolder, nullptr, window_, nullptr, false); }, nullptr, nullptr,
         "Choose the folder baked maps are written to. Empty: beside your last export, else the project's folder, "
         "else Bakes in your library folder.",
         "", ICON_LC_FOLDER_OPEN);
     // A bake run as a command (console, scripts, UI tests) shows its normal map too.
     setBakeListener([this](const Document& doc, std::shared_ptr<const BakeResult> r, const std::vector<std::string>& files) {
         const std::string folder = files.empty() ? std::string() : utf8(std::filesystem::path(std::u8string(files[0].begin(), files[0].end())).parent_path());
-        bake_->show(doc.activeSubtoolInfo().id, doc.mesh, std::move(r), files, folder);
+        bake_->show(doc.activePartInfo().id, doc.mesh, std::move(r), files, folder);
     });
 }
 
@@ -260,20 +272,20 @@ void App::startBake() {
         sources->push_back(std::move(high));
     } else {
         if (!doc_.mesh.hasUvs()) {
-            status_ = "Bake needs UVs on this Part (the low-poly): Tool > Texture Map > Auto UV";
+            status_ = "Bake needs UVs on this Part (the low-poly): Tool > Texture Image > Auto UV";
             return;
         }
         std::string source = "all";
-        for (int i = 0; i < doc_.subtoolCount(); ++i)
-            if (b.source && doc_.subtools[size_t(i)].id == b.source) source = doc_.subtools[size_t(i)].name;
-        if (!bakeSourceSubtools(doc_, source, idx, err)) {
+        for (int i = 0; i < doc_.partCount(); ++i)
+            if (b.source && doc_.parts[size_t(i)].id == b.source) source = doc_.parts[size_t(i)].name;
+        if (!bakeSourceParts(doc_, source, idx, err)) {
             status_ = err;
             return;
         }
     }
     if (doc_.sculptor.strokeActive()) endStroke();
     BakeSettings st = b.settings;
-    st.size = kSizes[std::clamp(b.sizeChoice, 0, 3)];
+    st.size = kSizes[std::clamp(b.sizeChoice, 0, kLastSize)];
     st.front = b.frontPct / 100.0f;
     st.rear = b.rearPct / 100.0f;
     st.aoDistance = b.aoDistancePct / 100.0f;
@@ -294,19 +306,19 @@ void App::startBake() {
     job->result = std::make_shared<BakeResult>();
     job->error = std::make_shared<std::string>();
     job->files = std::make_shared<std::vector<std::string>>();
-    job->subtool = doc_.activeSubtoolInfo().id;
+    job->part = doc_.activePartInfo().id;
     job->triangles = doc_.mesh.triangleCount();
     job->folder = folder;
     // The worker bakes copies, so sculpting can go on meanwhile.
     if (!b.levelSource) {
         *low = doc_.mesh;
-        for (int i : idx) sources->push_back(doc_.subtoolMesh(i));
+        for (int i : idx) sources->push_back(doc_.partMesh(i));
     }
     job->preview = !b.levelSource && udimTiles(*low).empty();
     job->tiles = std::make_shared<int>(0);
     std::promise<bool> promise;
     job->done = promise.get_future();
-    std::thread([promise = std::move(promise), low, sources, st, folder, name = safeName(doc_.activeSubtoolInfo().name),
+    std::thread([promise = std::move(promise), low, sources, st, folder, name = safeName(doc_.activePartInfo().name),
                  exr = b.exr, progress = job->progress, cancel = job->cancel, result = job->result, error = job->error,
                  files = job->files, tiles = job->tiles]() mutable {
         std::vector<const Mesh*> src;
@@ -318,7 +330,7 @@ void App::startBake() {
         });
         for (size_t i = 0; ok && i < results.size(); ++i) {
             std::vector<std::string> written;
-            ok = saveBakeMaps(results[i], folder, name, exr, written, *error);
+            ok = saveBakeMaps(results[i], folder, name, exr, written, *error, [&](float) { return !cancel->load(); }); // (Cancel works while the files are written too)
             files->insert(files->end(), written.begin(), written.end());
         }
         if (ok) {
@@ -355,10 +367,10 @@ void App::pollBake() {
         return;
     }
     int index = -1;
-    for (int i = 0; i < doc_.subtoolCount(); ++i)
-        if (doc_.subtools[size_t(i)].id == job->subtool) index = i;
-    if (job->preview && index >= 0 && doc_.subtoolMesh(index).triangleCount() == job->triangles)
-        b.show(job->subtool, doc_.subtoolMesh(index), job->result, *job->files, job->folder);
+    for (int i = 0; i < doc_.partCount(); ++i)
+        if (doc_.parts[size_t(i)].id == job->part) index = i;
+    if (job->preview && index >= 0 && doc_.partMesh(index).triangleCount() == job->triangles)
+        b.show(job->part, doc_.partMesh(index), job->result, *job->files, job->folder);
     else
         b.files = *job->files, b.writtenFolder = job->folder;
     status_ = bakeSummary(*job->result) + (*job->tiles ? " (" + std::to_string(*job->tiles) + " UDIM tiles)" : std::string()) +
@@ -374,26 +386,26 @@ void App::drawBakeContents() {
 
     // What the maps go onto.
     if (!m.hasUvs()) {
-        ImGui::TextDisabled("No UVs: Tool > Texture Map > Auto UV");
+        ImGui::TextDisabled("%s", tr("No UVs: Tool > Texture Image > Auto UV"));
     } else {
-        ImGui::TextDisabled("Onto %s (%zu tris, UVs)", doc_.activeSubtoolInfo().name.c_str(), m.triangleCount());
+        ImGui::TextDisabled(tr("Onto %s (%zu tris, UVs)"), doc_.activePartInfo().name.c_str(), m.triangleCount());
     }
     ui::HelpText("Low-poly", nullptr,
                  "Maps are baked onto the active Part's UVs: make the low-poly active (it needs UVs from import or "
-                 "from Auto UV in Tool > Texture Map), and keep the high-poly Part(s) visible.",
+                 "from Auto UV in Tool > Texture Image), and keep the high-poly Part(s) visible.",
                  kPath);
 
     // Source.
     std::string current = "All visible Parts";
     bool found = false;
-    for (int i = 0; i < doc_.subtoolCount(); ++i)
-        if (b.source && doc_.subtools[size_t(i)].id == b.source && i != doc_.activeSubtool) {
-            current = doc_.subtools[size_t(i)].name;
+    for (int i = 0; i < doc_.partCount(); ++i)
+        if (b.source && doc_.parts[size_t(i)].id == b.source && i != doc_.activePart) {
+            current = doc_.parts[size_t(i)].name;
             found = true;
         }
     if (!found) b.source = 0;
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Source");
+    ImGui::TextUnformatted(tr("Source"));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1);
     const bool hasLevels = subdivLevelCount(m) >= 2, hasMicroLevel = hasMicro(m);
@@ -402,12 +414,12 @@ void App::drawBakeContents() {
     if (b.levelSource == 1) current = "Own top subdivision level";
     if (b.levelSource == 2) current = "Own micro level";
     if (ImGui::BeginCombo("##bakesource", current.c_str())) {
-        if (hasLevels && ImGui::Selectable("Own top subdivision level##level", b.levelSource == 1)) b.levelSource = 1, b.source = 0;
-        if (hasMicroLevel && ImGui::Selectable("Own micro level##micro", b.levelSource == 2)) b.levelSource = 2, b.source = 0;
-        if (ImGui::Selectable("All visible Parts", b.source == 0 && !b.levelSource)) b.source = 0, b.levelSource = 0;
-        for (int i = 0; i < doc_.subtoolCount(); ++i) {
-            if (i == doc_.activeSubtool) continue;
-            const SubTool& st = doc_.subtools[size_t(i)];
+        if (hasLevels && ImGui::Selectable(tr("Own top subdivision level##level"), b.levelSource == 1)) b.levelSource = 1, b.source = 0;
+        if (hasMicroLevel && ImGui::Selectable(tr("Own micro level##micro"), b.levelSource == 2)) b.levelSource = 2, b.source = 0;
+        if (ImGui::Selectable(tr("All visible Parts"), b.source == 0 && !b.levelSource)) b.source = 0, b.levelSource = 0;
+        for (int i = 0; i < doc_.partCount(); ++i) {
+            if (i == doc_.activePart) continue;
+            const Part& st = doc_.parts[size_t(i)];
             ImGui::PushID(int(st.id));
             if (ImGui::Selectable(st.name.c_str(), b.source == st.id && !b.levelSource)) b.source = st.id, b.levelSource = 0;
             ImGui::PopID();
@@ -450,7 +462,7 @@ void App::drawBakeContents() {
 
     // Size and anti-aliasing.
     ImGui::SetNextItemWidth(half);
-    ImGui::Combo("##bakesize", &b.sizeChoice, kSizeLabels, 4);
+    ui::TextureSizeCombo("##bakesize", &b.sizeChoice, [this, &b](int size) { return bakeSizeProblem(size, b.settings.maps); });
     ui::HelpText("Map size", nullptr,
                  "Width and height of the maps: 1K, 2K (the default), 4K or 8K. Bake time and memory grow with the area "
                  "(an 8K bake holds about 200 MB per map while it runs).",
@@ -464,7 +476,7 @@ void App::drawBakeContents() {
                  kPath);
 
     // Ray distances.
-    ImGui::Checkbox("Auto distance", &b.settings.autoDistance);
+    ImGui::Checkbox(tr("Auto distance"), &b.settings.autoDistance);
     ui::HelpText("Auto distance", nullptr,
                  "Measure how far the high-poly lies in front of and behind the low-poly before baking, and cast rays just "
                  "that far. Turn it off to set Front and Rear yourself (e.g. when rays hit a nearby part).",
@@ -492,7 +504,7 @@ void App::drawBakeContents() {
                  "are mipmapped in an engine. 8 is plenty for 2K; use more for 4K and 8K.",
                  kPath);
     ImGui::SameLine();
-    const char* greens[] = {"OpenGL (Y+)", "DirectX (Y-)"};
+    const char* greens[] = {tr("OpenGL (Y+)"), tr("DirectX (Y-)")};
     int green = b.settings.flipGreen ? 1 : 0;
     ImGui::SetNextItemWidth(-1);
     if (ImGui::Combo("##bakegreen", &green, greens, 2)) b.settings.flipGreen = green == 1;
@@ -516,8 +528,8 @@ void App::drawBakeContents() {
 
     // Output.
     ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - style.ItemSpacing.x);
-    ImGui::InputTextWithHint("##bakefolder", lastExportFolder_.empty() ? "Output folder (default: project / library)"
-                                                                       : "Output folder (default: last export's)",
+    ImGui::InputTextWithHint("##bakefolder", tr(lastExportFolder_.empty() ? "Output folder (default: project / library)"
+                                                                       : "Output folder (default: last export's)"),
                              b.folder, sizeof b.folder);
     ui::HelpText("Output folder", nullptr,
                  "Where the maps are written, as <Part>_normal.png, _ao.png, _displacement.png (+ .exr) and so on. "
@@ -525,7 +537,7 @@ void App::drawBakeContents() {
                  kPath);
     ImGui::SameLine();
     ui::ActionButton(*this, "bake.choose_folder", ImVec2(ImGui::GetFrameHeight(), 0), ui::Look::Icon);
-    ImGui::Checkbox("EXR displacement", &b.exr);
+    ImGui::Checkbox(tr("EXR displacement"), &b.exr);
     ui::HelpText("EXR displacement", nullptr,
                  "Also write the displacement as a 32-bit float OpenEXR in world units (for renderers that take real "
                  "distances). The 16-bit PNG is always written.",
@@ -533,7 +545,7 @@ void App::drawBakeContents() {
 
     // Bake / progress.
     if (b.job) {
-        ImGui::ProgressBar(b.job->progress->load(), ImVec2(half, 0), "Baking...");
+        ImGui::ProgressBar(b.job->progress->load(), ImVec2(half, 0), tr("Baking..."));
         ui::HelpText("Baking", nullptr, "Baking on every core in the background; you can keep working.", kPath);
         ImGui::SameLine();
         ui::ActionButton(*this, "bake.cancel", ImVec2(-1, 0));
@@ -544,15 +556,24 @@ void App::drawBakeContents() {
     // The last bake.
     if (b.result) {
         const BakeResult& r = *b.result;
-        ImGui::TextDisabled("%dx%d in %.1f s from %zu tris", r.width, r.height, r.seconds, r.sourceTriangles);
+        ImGui::TextDisabled(tr("%dx%d in %.1f s from %zu tris"), r.width, r.height, r.seconds, r.sourceTriangles);
         if (r.has(BakeMap::Displacement))
-            ImGui::TextDisabled("Displacement: mid-grey = 0, white = +%.4g", double(r.displacementScale));
-        if (r.missRatio() >= 0.0005f) {
+            ImGui::TextDisabled(tr("Displacement: mid-grey = 0, white = +%.4g"), double(r.displacementScale));
+        if (r.autoDistance && r.diagonal > 0.0f)
+            ImGui::TextDisabled(tr("Auto distance: Front %.1f%%, Rear %.1f%%"), double(100.0f * r.front / r.diagonal),
+                                double(100.0f * r.rear / r.diagonal));
+        if (r.missRatio() >= BakeResult::kMissWarn) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(ui::color::danger));
-            ImGui::TextWrapped("%.1f%% of texels found no surface: raise Front / Rear", double(100.0f * r.missRatio()));
+            if (r.hasSuggestion() && r.diagonal > 0.0f)
+                ImGui::TextWrapped(tr("%.1f%% of the map found no surface: raise the search distance to Front %.1f%%, Rear %.1f%%"),
+                                   double(100.0f * r.missRatio()), double(100.0f * r.suggestFront / r.diagonal),
+                                   double(100.0f * r.suggestRear / r.diagonal));
+            else
+                ImGui::TextWrapped(tr("%.1f%% of texels found no surface: raise Front / Rear"), double(100.0f * r.missRatio()));
             ImGui::PopStyleColor();
+            if (r.hasSuggestion()) ui::ActionButton(*this, "bake.again_suggested", ImVec2(-1, 0));
         }
-        ImGui::Checkbox("Preview Normal Map", &b.preview);
+        ImGui::Checkbox(tr("Preview Normal Map"), &b.preview);
         ui::HelpAction(*this, "bake.preview");
         ImGui::SameLine();
         ui::ActionButton(*this, "bake.open_folder", ImVec2(-1, 0));

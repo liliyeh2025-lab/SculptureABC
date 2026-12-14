@@ -20,10 +20,12 @@ namespace sf {
 
 struct PaintTexture;
 struct MultiresStack;
+struct FrozenLevels;
 struct SubdivTopology;
 struct ImplicitAdjacency;
 struct MicroMesh;
 struct SelectionSetList;
+struct SkinRig;
 
 // The vertices or triangles around a vertex (Mesh::neighbors, Mesh::vertexTriangles), in ascending order: a view
 // of the mesh's adjacency lists or, where the mesh's adjacency is implicit, the list itself. Use it like a span
@@ -80,12 +82,75 @@ struct SculptLayer {
 // a feature needs them, so plain meshes pay nothing. When present their size
 // always matches the vertex / triangle / corner count; rebuildTopology()
 // drops any that don't.
-// One sphere of a ZSphere armature (core/ZSpheres.h): the root is index 0 with parent -1; every other sphere
+// One sphere of a Forge Sphere armature (core/Forge Spheres.h): the root is index 0 with parent -1; every other sphere
 // grows from `parent`.
-struct ZSphere {
+struct ForgeSphere {
     glm::vec3 center{0.0f};
     float radius = 1.0f;
     int parent = -1;
+    std::string name; // a joint name ("left_elbow"; core/Mannequins.h poses by it); empty for a plain sphere
+};
+
+// A Tube's curve (core/Tube.h): control points the tube passes through, each with its own radius. Not empty =
+// a Tube Part, whose triangles are swept along the curve until Bake.
+struct TubePoint {
+    glm::vec3 position{0.0f};
+    float radius = 0.1f;
+};
+struct TubeShape {
+    std::vector<TubePoint> points;
+    bool flatCaps = false; // flat ends instead of round
+    bool mirrorX = false;  // a mirror copy across x = 0 (symmetry X)
+    float edge = 0.0f;     // target edge length; 0 = from the radius (16 sides around the average)
+    // Rope, Braid (three strands) and Sleeve (a hollow tube, open ends) are built from the round sweep, not one outline.
+    enum class Profile : uint8_t { Round, Square, Triangle, Ribbon, Rope, Braid, Sleeve, Star };
+    Profile profile = Profile::Round; // the cross-section (its "radius" is half its width)
+    float thickness = 0.25f;          // Ribbon: its thickness as a fraction of its width
+    float corner = 0.0f;              // Square: the corners' radius as a fraction of the half width (0 sharp, 1 round)
+    int starPoints = 5;               // Star: how many points (3..12)
+    float roll = 0.0f;                // degrees the cross-section is turned about the curve (the Turn slider)
+    glm::vec3 up{0.0f};               // the first ring's orientation (0: automatic)
+    float taperStart = 0.0f, taperEnd = 0.0f; // fraction of the length narrowing to a point at each end
+    float twist = 0.0f;  // degrees the cross-section turns from the start to the end (on top of roll)
+    float spin = 0.0f;   // degrees it turns per average radius of length (on top of roll and twist)
+    int strands = 3;     // Rope/Braid: how many strands (1..8; a rope of one strand is a spring)
+    float spread = 0.5f; // Rope/Braid: strand spacing (0.5: touching); Sleeve: wall thickness (half of it, as a fraction of the radius)
+    bool curve = false;  // a Curve Part: only the guide line (a thin wire) is swept until Tube from curve clears this
+    bool straight = false; // a polyline: straight spans between the points, sharp corners (else a smooth curve through them)
+    bool empty() const { return points.empty(); }
+};
+
+// Curve bridge (core/CurveBridge.h): what a bridge Part is made from. `a` and `b` are the ids of the two curve
+// Parts (Part::id; saved as list positions). `fingerprint` (the setup and the two curves' points) and `meshHash` (the
+// strip as built) tell the refresh when the strip is out of date, or was sculpted by hand (it then stops following).
+constexpr int kBridgeMaxRows = 64;
+constexpr int kBridgeMaxSegments = 1000;
+constexpr size_t kBridgeMaxQuads = 200000; // one strip's quads (rows x segments); fewer segments are used above it
+constexpr float kBridgeMaxThickness = 1.0f;
+struct BridgeSpec {
+    uint32_t a = 0, b = 0;   // 0: not a bridge
+    int rows = 6;            // quads across the strip, from curve a to curve b (1..kBridgeMaxRows)
+    int segments = 0;        // quads along it (0: automatic, 1..kBridgeMaxSegments)
+    float thickness = 0.0f;  // a fraction of the strip's average width (0: an open sheet; above 0 a closed solid)
+    bool reverse = false;    // curve b is walked from its end (set when the curves are drawn in opposite directions)
+    bool flip = false;       // the other face is the front
+    bool surface = false;    // the rows between the curves are put on the nearest surface of the other Parts (curves drawn on a model)
+    uint64_t fingerprint = 0;
+    uint64_t meshHash = 0;
+    bool active() const { return a != 0 && b != 0; }
+};
+
+// A Part's frame: `axes` (columns, orthonormal, right-handed; turned by whole-Part rotations), `origin` (where the Part's own
+// origin has gone: the point a whole-Part transform moves like any other) and `scale` (the uniform size the Part was given;
+// for a non-uniform scale the cube root of the volume change, so approximate there). local = axes^T (world - origin) / scale.
+// Identity for a Part nobody moved. Local symmetry reads the axes; its planes go through the Part's centre (symmetryPivot).
+struct PartFrame {
+    glm::mat3 axes{1.0f};
+    glm::vec3 origin{0.0f};
+    float scale = 1.0f;
+    bool identity() const { return axes == glm::mat3(1.0f) && origin == glm::vec3(0.0f) && scale == 1.0f; }
+    bool operator==(const PartFrame& o) const { return axes == o.axes && origin == o.origin && scale == o.scale; }
+    bool operator!=(const PartFrame& o) const { return !(*this == o); }
 };
 
 class Mesh {
@@ -94,17 +159,21 @@ public:
     std::vector<glm::vec3> normals;
     std::vector<glm::uvec3> triangles;
 
-    // Per vertex: mask (0 = free, 1 = fully masked) and polypaint (linear RGB, 0..1).
+    // Per vertex: mask (0 = free, 1 = fully masked) and vertex paint (linear RGB, 0..1).
     std::vector<float> mask;
     std::vector<glm::vec3> colors;
-    // Per triangle: polygroup id (empty = everything in group 0) and hidden flag (empty = all visible).
-    std::vector<uint32_t> polygroups;
+    // Per triangle: face group id (empty = everything in group 0) and hidden flag (empty = all visible).
+    std::vector<uint32_t> facegroups;
     std::vector<uint8_t> hidden;
     // Per triangle corner (3 per triangle, in triangle order): texture coordinates.
     std::vector<glm::vec2> uvs;
     // Per triangle corner (empty = none): UV editing flags (core/Uv.h), kUvSeam on the edge from this corner to
     // the next (a marked seam, kept on both sides of the edge) and kUvPin (the corner's UV stays put on Unwrap).
     std::vector<uint8_t> uvFlags;
+    // Per triangle corner (empty = none): the crease of the edge from this corner to the next, 0..1 (#108, core/
+    // EdgeSelect.h; 1 = fully sharp), kept on both sides of the edge. Set on a base level: subdivision keeps creased
+    // edges sharp. A quad's diagonal is no edge and has none.
+    std::vector<float> creases;
     // Per triangle: the triangle it forms a quad with (kNoQuad = a plain triangle; empty = no quads). Imported
     // quads are split into two triangles that keep each other here, so the wireframe and the exporters can
     // show and write them as quads again. Pairs are symmetric and share one edge, wound oppositely;
@@ -114,24 +183,25 @@ public:
 
     bool hasMask() const { return !mask.empty(); }
     bool hasColors() const { return !colors.empty(); }
-    bool hasPolygroups() const { return !polygroups.empty(); }
+    bool hasFaceGroups() const { return !facegroups.empty(); }
     bool hasHidden() const { return !hidden.empty(); }
     bool hasUvs() const { return !uvs.empty(); }
     bool hasUvFlags() const { return !uvFlags.empty(); }
+    bool hasCreases() const { return !creases.empty(); }
     bool hasQuads() const { return !quadPartners.empty(); }
 
     float maskAt(uint32_t v) const { return mask.empty() ? 0.0f : mask[v]; }
     glm::vec3 colorAt(uint32_t v, const glm::vec3& fallback = glm::vec3(1.0f)) const {
         return colors.empty() ? fallback : colors[v];
     }
-    uint32_t polygroupAt(uint32_t t) const { return polygroups.empty() ? 0u : polygroups[t]; }
+    uint32_t facegroupAt(uint32_t t) const { return facegroups.empty() ? 0u : facegroups[t]; }
     bool triangleHidden(uint32_t t) const { return !hidden.empty() && hidden[t] != 0; }
     // The triangle `t` is shown and exported as one quad with, or kNoQuad: a stored pair whose halves share a
-    // polygroup (a pair split between groups shows and exports as two triangles).
+    // face group (a pair split between groups shows and exports as two triangles).
     uint32_t quadPartnerAt(uint32_t t) const {
         if (quadPartners.empty()) return kNoQuad;
         const uint32_t u = quadPartners[t];
-        return u < quadPartners.size() && polygroupAt(t) == polygroupAt(u) ? u : kNoQuad;
+        return u < quadPartners.size() && facegroupAt(t) == facegroupAt(u) ? u : kNoQuad;
     }
     // Which edge of `t` (t[e] -> t[(e + 1) % 3]) is the diagonal it shares with triangle `u` (wound the other
     // way in `u`, whose third corner is not on `t`), or -1 when they don't form a quad.
@@ -148,18 +218,20 @@ public:
     // Allocate an attribute (no-op if present); returns it for convenience.
     std::vector<float>& ensureMask(float fill = 0.0f);
     std::vector<glm::vec3>& ensureColors(const glm::vec3& fill = glm::vec3(1.0f));
-    std::vector<uint32_t>& ensurePolygroups(uint32_t fill = 0);
+    std::vector<uint32_t>& ensureFaceGroups(uint32_t fill = 0);
     std::vector<uint8_t>& ensureHidden();
     std::vector<uint32_t>& ensureQuadPartners();
+    std::vector<float>& ensureCreases();
     // Records triangles `t` and `u` as one quad (growing quadPartners to the triangle count, so it can be called
     // while triangles are being added).
     void pairQuad(uint32_t t, uint32_t u);
     // Free an attribute again once it holds only its default (e.g. after "clear mask" / "show all").
     void clearMask() { std::vector<float>().swap(mask); }
     void clearColors() { std::vector<glm::vec3>().swap(colors); }
-    void clearPolygroups() { std::vector<uint32_t>().swap(polygroups); }
+    void clearFaceGroups() { std::vector<uint32_t>().swap(facegroups); }
     void clearHidden() { std::vector<uint8_t>().swap(hidden); }
     void clearQuads() { std::vector<uint32_t>().swap(quadPartners); }
+    void clearCreases() { std::vector<float>().swap(creases); }
     // Drops attributes whose size no longer matches the mesh and unpairs invalid quad pairs (called by
     // rebuildTopology).
     void sanitizeAttributes();
@@ -183,10 +255,19 @@ public:
 
     // Paint layers (core/PaintLayer.h). While any exist, `paintBase` holds the
     // Base layer and `colors` the composited stack; `activePaintLayer` is the
-    // layer painting writes into (-1 = Base). Empty = plain polypaint in `colors`.
+    // layer painting writes into (-1 = Base). Empty = plain vertex paint in `colors`.
     std::vector<glm::vec3> paintBase;
     std::vector<PaintLayer> paintLayers;
     int activePaintLayer = -1;
+    // The colour vertex paint last laid on `colors` / `paintBase` (paintVertex fills it): one target colour (a brush
+    // colour, or white for an erase) lets a stroke at a low subdivision level reach the detail above as
+    // lerp(old, target, amount) instead of a difference (and an undo of it take that back exactly). state 2 = several
+    // colours since subdivCommit took the paint up; `settled` = it did, so the next paintVertex starts afresh.
+    struct PaintTarget {
+        glm::vec3 color{1.0f};
+        uint8_t state = 0; // 0 none, 1 one colour, 2 mixed
+        bool settled = false;
+    } paintTarget;
 
     // Texture painting (core/Texture.h): an RGBA texture on the UVs, shared by copies of the mesh until
     // one of them changes it (mutableTexture copies first). `paintToTexture`: the Paint brush, fills and
@@ -197,6 +278,10 @@ public:
     // Subdivision levels (core/Multires.h): the stack this mesh is one level of, shared copy-on-write by
     // copies of the mesh. Null = a plain mesh. sanitizeAttributes() drops it if the topology no longer fits.
     std::shared_ptr<MultiresStack> multires;
+    // Frozen subdivision levels (core/Multires.h, Freeze Levels): the top level's surface, kept while the Part is its
+    // plain base so the base's topology can be edited; Unfreeze Levels puts the detail back. Belongs to the Part (tools
+    // that rebuild the mesh keep it). Null = not frozen.
+    std::shared_ptr<const FrozenLevels> frozen;
 
     // Micro-displacement level (core/Micro.h): above this mesh (the base, its highest subdivision level), a grid of
     // scalar displacements per triangle that the brushes and the renderer use instead of the mesh. Shared
@@ -204,15 +289,31 @@ public:
     // triangle or vertex count changes.
     std::shared_ptr<MicroMesh> micro;
 
-    // ZSpheres (core/ZSpheres.h): not empty = a ZSphere SubTool, whose triangles are made from this armature (the
-    // spheres and their links, or the skin while `zspherePreview`). Copies, undo steps and projects carry it.
-    std::vector<ZSphere> zspheres;
-    bool zspherePreview = false;
+    // Forge Spheres (core/Forge Spheres.h): not empty = a Forge Sphere Part, whose triangles are made from this armature (the
+    // spheres and their links, or the skin while `Forge SpherePreview`). Copies, undo steps and projects carry it.
+    std::vector<ForgeSphere> forgespheres;
+    bool forgespherePreview = false;
 
-    // Selection Sets (core/SelectionSets.h): named snapshots of the mask, polygroups, vertex paint, hidden faces, UVs
+    // Tube (core/Tube.h): not empty = a Tube Part, whose triangles are swept from this curve; Bake clears it.
+    TubeShape tube;
+
+    // Curve bridge (core/CurveBridge.h): `bridge.active()` = a strip between two curve Parts, built again while they
+    // change. Undo steps and projects carry it; sculpting the strip, or Bake, clears it.
+    BridgeSpec bridge;
+
+    // Selection Sets (core/SelectionSets.h): named snapshots of the mask, face groups, vertex paint, hidden faces, UVs
     // and shape, immutable and shared by copies of the mesh (undo steps swap the whole list). They belong to the
     // Part, not to one subdivision level: stepping levels keeps them. Null = none.
     std::shared_ptr<const SelectionSetList> selectionSets;
+
+    // Skeleton and skin weights (core/Skeleton.h): a Part imported with a rig, posed by turning its joints. Immutable and
+    // shared like the sets (a pose makes a new one; undo steps swap it, UndoRecord::skin). Null = none.
+    std::shared_ptr<const SkinRig> skin;
+
+    // Where the Part is, in its own terms: a frame that whole-Part transforms (the Gizmo, `transform`, unmasked) and Mirror
+    // keep up to date, so what follows the Part (Local symmetry's planes, a triplanar projection) follows it. Undo steps swap
+    // it (UndoRecord::frame); projects save it (the optional Part field "frame").
+    PartFrame frame;
 
     size_t vertexCount() const { return positions.size(); }
     size_t triangleCount() const { return triangles.size(); }
@@ -280,7 +381,7 @@ public:
     // GPU synchronisation state: [dirtyBegin, dirtyEnd) bounds what needs re-uploading,
     // topologyDirty means everything (including indices) does.
     // Vertex attributes (mask, colours) share the vertex range; facesDirty
-    // means per-triangle state (hidden, polygroups) needs re-uploading.
+    // means per-triangle state (hidden, face groups) needs re-uploading.
     // Within the range each changed vertex has a bit in dirtyBits, and each block of kDirtyBlock vertices with
     // any a mark in dirtyBlocks, so uploads find a dab's vertices without scanning the mesh (core/UploadOrder.h).
     uint32_t dirtyBegin = std::numeric_limits<uint32_t>::max();
@@ -294,6 +395,9 @@ public:
     // renumbered, so possibly >= triangleCount()) since the last upload. A renderer can patch those instead of
     // a full upload; topologyDirty still means everything. Cleared by clearDirty().
     std::vector<uint32_t> changedTriangles;
+    // The Face group brush (core/FaceGroups.h faceGroupDab): triangles whose face group changed since the last upload.
+    // A renderer re-sends just those groups; facesDirty still means every per-triangle state. Cleared by clearDirty().
+    std::vector<uint32_t> groupChanged;
 
     void markDirty(uint32_t v) {
         dirtyBegin = std::min(dirtyBegin, v);
@@ -348,7 +452,8 @@ void taubinSmooth(Mesh& m, int iterations);
 // hold per-vertex deltas indexed like m.positions and become sculpt layers.
 // Optional attributes of `m` are carried over (vertex ones from the first
 // vertex of each welded group, triangle/corner ones per kept triangle).
-Mesh weldImported(const Mesh& m, const std::vector<SculptLayer>& layers = {});
+// `kept` (optional) gets, per welded vertex, the input vertex it was made from (the first of those merged into it).
+Mesh weldImported(const Mesh& m, const std::vector<SculptLayer>& layers = {}, std::vector<uint32_t>* kept = nullptr);
 
 // Carries the quad pairs of `src` over to `dst`, built from some of its triangles: `newIndex[t]` is the index of
 // src triangle t in dst (Mesh::kNoQuad = dropped). Pairs that lost a half are dropped; call before
@@ -363,7 +468,8 @@ glm::vec3 linearToSrgb(const glm::vec3& c);
 
 // Gives every vertex of `dst` the mask and colour of the nearest vertex of
 // `src` (only the attributes `src` has). For rebuilt surfaces such as voxel
-// remesh or re-imported scans; needs no topology.
-void transferVertexAttributes(const Mesh& src, Mesh& dst);
+// remesh or re-imported scans; needs no topology. `withColors` false leaves the
+// colour to the caller (Voxel Remesh interpolates it, transferSmoothColors).
+void transferVertexAttributes(const Mesh& src, Mesh& dst, bool withColors = true);
 
 } // namespace sf

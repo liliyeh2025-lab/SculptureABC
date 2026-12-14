@@ -6,12 +6,15 @@
 #include "core/BrushRecipe.h"
 #include "core/Commands.h"
 #include "core/Image.h"
+#include "core/LegacyNames.h"
 #include "core/Macro.h"
+#include "core/Plugin.h"
 #include "core/MaterialRecipe.h"
 #include "core/RadialMenu.h"
 #include "core/UpdateCheck.h"
 #include "core/Vdm.h"
 #include "io/Zip.h"
+#include "core/Utf8Path.h"
 
 #include <stb_image.h>
 
@@ -78,7 +81,7 @@ bool readWholeFile(const std::string& path, std::vector<uint8_t>& out, uint64_t 
         return false;
     }
     if (size > cap) {
-        error = fs::path(p).filename().string() + " is too big (" + std::to_string(size >> 20) + " MB; at most " +
+        error = pathToUtf8(p.filename()) + " is too big (" + std::to_string(size >> 20) + " MB; at most " +
                 std::to_string(cap >> 20) + " MB)";
         return false;
     }
@@ -131,6 +134,9 @@ bool versionOk(const std::string& v) {
 
 } // namespace
 
+bool packTextOk(const std::string& s, size_t maxBytes, bool multiline) { return cleanTextOk(s, maxBytes, multiline); }
+bool packIdValid(const std::string& id) { return packIdOk(id); }
+
 // ---------------------------------------------------------------------------
 // Item types
 // ---------------------------------------------------------------------------
@@ -139,12 +145,13 @@ const char* packItemTypeId(PackItemType t) {
     switch (t) {
     case PackItemType::Brush: return "brush";
     case PackItemType::Alpha: return "alpha";
-    case PackItemType::Matcap: return "matcap";
+    case PackItemType::LitSphere: return "litsphere";
     case PackItemType::Material: return "material";
     case PackItemType::Vdm: return "vdm";
     case PackItemType::Keymap: return "keymap";
     case PackItemType::PieMenu: return "piemenu";
     case PackItemType::Macro: return "macro";
+    case PackItemType::Plugin: return "plugin";
     case PackItemType::Count: break;
     }
     return "";
@@ -154,12 +161,13 @@ const char* packItemFolder(PackItemType t) {
     switch (t) {
     case PackItemType::Brush: return "brushes";
     case PackItemType::Alpha: return "alphas";
-    case PackItemType::Matcap: return "matcaps";
+    case PackItemType::LitSphere: return "litspheres";
     case PackItemType::Material: return "materials";
     case PackItemType::Vdm: return "vdms";
     case PackItemType::Keymap: return "keymaps";
     case PackItemType::PieMenu: return "piemenus";
     case PackItemType::Macro: return "macros";
+    case PackItemType::Plugin: return "plugins";
     case PackItemType::Count: break;
     }
     return "";
@@ -170,12 +178,13 @@ const char* packItemLabel(PackItemType t, int count) {
     switch (t) {
     case PackItemType::Brush: return one ? "brush" : "brushes";
     case PackItemType::Alpha: return one ? "alpha" : "alphas";
-    case PackItemType::Matcap: return one ? "Lit Sphere" : "Lit Spheres";
+    case PackItemType::LitSphere: return one ? "Lit Sphere" : "Lit Spheres";
     case PackItemType::Material: return one ? "Material Recipe" : "Material Recipes";
     case PackItemType::Vdm: return one ? "VDM" : "VDMs";
     case PackItemType::Keymap: return one ? "keymap" : "keymaps";
     case PackItemType::PieMenu: return one ? "pie menu" : "pie menus";
     case PackItemType::Macro: return one ? "macro" : "macros";
+    case PackItemType::Plugin: return one ? "plugin" : "plugins";
     case PackItemType::Count: break;
     }
     return "";
@@ -195,12 +204,13 @@ bool packItemExtensionOk(PackItemType t, const std::string& fileName) {
     switch (t) {
     case PackItemType::Brush: return ext == ".sfbrush";
     case PackItemType::Alpha:
-    case PackItemType::Matcap: return ext == ".png" || ext == ".jpg" || ext == ".jpeg";
+    case PackItemType::LitSphere: return ext == ".png" || ext == ".jpg" || ext == ".jpeg";
     case PackItemType::Material: return ext == kMaterialRecipeExtension;
     case PackItemType::Vdm: return ext == ".sfvdm";
     case PackItemType::Keymap:
     case PackItemType::PieMenu: return ext == ".json";
     case PackItemType::Macro: return ext == kMacroExtension;
+    case PackItemType::Plugin: return ext == kPluginExtension;
     case PackItemType::Count: break;
     }
     return false;
@@ -322,7 +332,8 @@ bool parsePackManifest(const std::string& textIn, PackManifest& out, std::string
             return false;
         }
         PackItem item;
-        if (!packItemTypeFromId(it["type"].asString(), item.type)) {
+        // legacy::modernize: a pack made for an older version names some types and folders the old way.
+        if (!packItemTypeFromId(legacy::modernize(it["type"].asString()), item.type)) {
             error = where + " has an unknown type \"" + radialCleanText(it["type"].asString(), 40) + "\"";
             return false;
         }
@@ -333,8 +344,10 @@ bool parsePackManifest(const std::string& textIn, PackManifest& out, std::string
             return false;
         }
         const std::string folder = std::string(packItemFolder(item.type)) + "/";
-        if (item.path.compare(0, folder.size(), folder) != 0 || item.path.find('/', folder.size()) != std::string::npos ||
-            item.path.size() == folder.size()) {
+        if (const std::string inFolder = legacy::modernize(item.path.substr(0, item.path.find('/') + 1)) +
+                                         item.path.substr(item.path.find('/') + 1);
+            inFolder.compare(0, folder.size(), folder) != 0 || item.path.find('/', item.path.find('/') + 1) != std::string::npos ||
+            inFolder.size() == folder.size()) {
             error = where + ": a " + packItemTypeId(item.type) + " must be directly in " + folder;
             return false;
         }
@@ -709,7 +722,7 @@ bool checkPackFile(PackItemType type, const PackFile& f, const CommandRegistry* 
         return true;
     }
     case PackItemType::Alpha:
-    case PackItemType::Matcap: return imageOk(f.data, 4096, error, f.name);
+    case PackItemType::LitSphere: return imageOk(f.data, 4096, error, f.name);
     case PackItemType::Material: {
         if (f.data.size() > 256 * 1024) {
             error = "\"" + shown + "\" is too big for a Material Recipe";
@@ -767,6 +780,15 @@ bool checkPackFile(PackItemType type, const PackFile& f, const CommandRegistry* 
         }
         if (!parseMacro(text(f.data), registry, m, err, stemOf(f.name))) {
             error = "\"" + shown + "\": " + err;
+            return false;
+        }
+        return true;
+    }
+    case PackItemType::Plugin: {
+        PluginManifest m;
+        std::string err;
+        if (!readPlugin(f.data, m, err)) {
+            error = "\"" + shown + "\" is not a plugin SculptForge can install: " + err;
             return false;
         }
         return true;
@@ -848,6 +870,19 @@ bool reviewPackFiles(std::vector<PackFile> files, PackReview& out, std::string& 
         if (!checkPackFile(it->second, f, registry, error)) return false;
         ++out.counts[size_t(it->second)];
         out.itemNames.push_back(std::string(packItemTypeId(it->second)) + ": " + stemOf(f.name));
+        if (it->second == PackItemType::Plugin) {
+            PluginManifest pm;
+            std::string err;
+            readPlugin(f.data, pm, err); // checked above
+            PackReview::Plugin r;
+            r.file = f.name;
+            r.name = pm.name;
+            r.version = pm.version;
+            r.kind = pluginKindLabel(pm.kind);
+            r.bytes = f.data.size();
+            for (const PluginParam& q : pm.params) r.params += (r.params.empty() ? "" : ", ") + q.label;
+            out.plugins.push_back(std::move(r));
+        }
     }
     for (const PackItem& it : m.contents)
         if (!present.count(it.path)) {
@@ -1302,8 +1337,8 @@ void registerPackCommands(CommandRegistry& registry) {
                       return {true, "Removed pack " + argString(a, "id")};
                   }});
     registry.add({"pack_create",
-                  "Make a pack (.sfpack) from a folder laid out like one: brushes/, alphas/, matcaps/, materials/, vdms/, "
-                  "keymaps/, piemenus/ and macros/ (each with its own file types), plus LICENSE.txt and preview.png if "
+                  "Make a pack (.sfpack) from a folder laid out like one: brushes/, alphas/, litspheres/, materials/, vdms/, "
+                  "keymaps/, piemenus/, macros/ and plugins/ (each with its own file types), plus LICENSE.txt and preview.png if "
                   "there. Everything is checked exactly as an install would check it.",
                   {{"folder", T::String, "The folder holding the items.", true},
                    {"path", T::String, "The .sfpack to write.", true},
@@ -1313,7 +1348,7 @@ void registerPackCommands(CommandRegistry& registry) {
                    {"author", T::String, "Who made it.", true},
                    {"license", T::String, "License, e.g. CC-BY-4.0.", true},
                    {"description", T::String, "What it holds.", false},
-                   {"channel", T::String, "insider marks the monthly pack or an Insider drop (display only).", false}},
+                   {"channel", T::String, "insider marks a members' pack (Member Requests; display only).", false}},
                   [reg](Document&, const Args& a) -> CommandResult {
                       PackManifest m;
                       m.id = argString(a, "id");

@@ -1,24 +1,34 @@
 # Image and text to 3D
 
+![The Generate 3D window with a sketch loaded and the Hugging Face service selected](images/generate-3d.jpg)
+
+> **In short:**
+> - Turn a picture or a written description into a 3D model you can sculpt.
+> - Use free Hugging Face models, your own ComfyUI server, paid services or an offline blockout.
+> - Generate for form, then remesh for topology.
+
 SculptForge can turn a picture or a written description into a full 3D model that you can sculpt straight
 away. This chapter covers the **Generate 3D** window, the services it can use (free Hugging Face models, your
 own ComfyUI server, paid fal.ai or Meshy, your own command line, or an offline blockout) and the offline image
 tools: relief, inflate and stamp.
 
-![The Generate 3D window with a sketch loaded and the Hugging Face service selected](images/generate-3d.jpg)
-
 ## How it works
 
+Generate for form, remesh for topology: one pass is never asked to deliver both.
+
 1. You give SculptForge an image (a sketch, concept art, a photo of a figurine) or a short description.
-2. The service you picked reconstructs a complete mesh: front, back, limbs and all.
-3. SculptForge opens the result as a new scene and, unless you choose otherwise, **Quad Remeshes** it into
-   clean quads with one subdivision level that holds the detail, ready to sculpt and subdivide.
+2. The service you picked reconstructs complete meshes, front, back, limbs and all: up to three **candidates** at
+   once, shown side by side as a shaded thumbnail over a flat black silhouette.
+3. You pick the strongest form. It becomes a Part, exactly as generated.
+4. **Result** is one choice, made before or after generating. **Sculpting base** (the default) rebuilds the pick at
+   once as a clean, even mesh to sculpt on: a Voxel Remesh, then a Quad Remesh into clean quads of moderate density
+   with one subdivision level that holds the detail; the model as generated stays as a hidden Part, to Project Detail
+   from later. **Reference** keeps the pick exactly as generated, every triangle, at full fidelity.
+5. Every Part an AI made carries a provenance tag (provider, model, date, app version, pass): hover it in the Parts list. It is saved in
+   projects and kept in glTF, USD and OBJ exports ([AI services and privacy](https://github.com/islandmed/SculptForge/blob/main/docs/ai-services.md#provenance-tag-on-ai-output)).
 
 Nothing leaves your computer until you choose a hosted service and press **Generate 3D model**. For exactly
 what is sent where, see [AI services and privacy](#privacy-and-model-licences) below.
-
-> **ZBrush:** ZBrush has no built-in image-to-3D. The closest workflow is blocking out a base mesh by hand
-> with DynaMesh or Forge Spheres; here you get a starting shape in seconds and refine it with the usual brushes.
 
 ## Open the Generate 3D window
 
@@ -31,8 +41,8 @@ Any of these opens it:
 
 The window has two tabs, **From image** and **From text**.
 
-> **Warning:** A generated model replaces the current scene without asking, and arrives as a new, untitled
-> scene. Save your work (<kbd>Ctrl</kbd>+<kbd>S</kbd>) before you generate.
+A picked model joins the scene as a new Part named **Generated**, placed beside your work. Only an untitled scene
+you haven't touched (the starting sphere) is replaced by it.
 
 ## Generate from an image
 
@@ -41,20 +51,58 @@ The window has two tabs, **From image** and **From text**.
 2. Pick a service in the drop-down under **Full 3D model (AI reconstruction)**. The default is **Hugging Face
    - free models**.
 3. Set the service's options (model, token or key, see below).
-4. Choose **Remesh** and its **Resolution** (96 to 400, default 256; higher keeps more detail):
-   - **Quad Remesh** (the default): clean, all-quad topology of about resolution² / 2 quads (32768 at 256), then
-     one subdivision level projected onto the model so the detail survives. Generated meshes often have holes
-     and overlapping pieces, so a voxel pass cleans the mesh up first. Step down to the quad cage with
-     <kbd>Shift</kbd>+<kbd>D</kbd>.
-   - **Voxel remesh**: one even, watertight triangle surface. Faster (about a second).
-   - **Off (raw mesh)**: the model exactly as the service made it.
-5. Click **Generate 3D model**. A progress bar shows the queue position and progress; **Cancel** stops the
-   job.
+4. Set **Candidates** (1 to 3): how many shapes to make at once. Free and local services start at 3. Paid
+   services (fal.ai, Meshy, Hyper3D, Tripo) start at 1, because each candidate is one generation billed to your key;
+   above 1 the window says how many are billed.
+5. Leave **Remove flat background** on (the default) to drop the flat plane a picture's background often
+   becomes: a thin wall behind or a ground under the subject that covers most of the model's bounds. A relief
+   or a coin on its own is kept. The status line says when a plane was removed. It also cuts a plain backdrop (a flat
+   colour, a vignette, a rounded icon plate) out of the picture before it is sent, so the models don't build the
+   backdrop too. A picture with a busy background gets the tip "Best results: a single object on a plain or
+   transparent background."
+6. Click **Generate 3D model**. A progress bar shows the queue position and progress ("1 of 3 ready" with
+   several candidates); **Cancel** stops the job.
 
-When it finishes, the status line reports the size before and after remeshing, for example
-"Generated model imported (47214 tris, remeshed to 133540 quads (2 subdivision levels)) - ready to sculpt".
-Quad Remesh takes about 10 to 25 seconds after the model arrives (a 47,000-triangle Hunyuan3D head took 22 s
-on a busy 10-core computer); the progress bar shows it and the window stays usable.
+### Pick the strongest form
+
+With more than one candidate, **Pick the strongest form** shows each one as a shaded thumbnail over its silhouette,
+flat black on a light background. Judge the outline, not the detail: a strong silhouette sculpts well, and fine detail
+is what you add next.
+
+Click a picture or **Pick A** / **Pick B** / **Pick C**. If a service ignores the random seed and sends the same shape
+twice, the window says "Same shape as A".
+
+The others are discarded, unless **Keep the others as hidden Parts** is on: then they stay in the Parts list,
+hidden ("Option A", "Option C"), in the same place as the pick, to compare or use later. **Discard all** drops every candidate. With one candidate there is nothing to
+compare, so it lands at once.
+
+### Result: sculpting base or reference
+
+Generated meshes are uneven, often holey and full of overlapping pieces: good form, poor topology. Under **Result**
+you choose, before or after generating, what the candidate you pick becomes:
+
+- **Sculpting base: moderate density, clean quads** (the default). The moment you pick, the model is rebuilt as a
+  Voxel Remesh, then a Quad Remesh into clean all-quad topology of about 32768 quads with one subdivision level
+  projected onto the model so the detail survives: one click from form to topology. Step down to the quad cage with
+  <kbd>Shift</kbd>+<kbd>D</kbd>. The model as generated stays as a hidden Part right below the base, named "Reference":
+  divide the base, then click **Project Detail from the high-detail copy** to bring the fine detail back onto it. Undo
+  goes back to the model as generated.
+- **Reference: high fidelity**. The pick stays exactly as the service made it, every triangle, nothing rebuilt: sculpt
+  on a base of your own and Project Detail from it, or export it as it is.
+
+**Advanced** (under the Sculpting base choice) holds the remesh knobs: **Then Quad Remesh** (off: the even, watertight
+triangle surface of the Voxel Remesh alone, about a second), **Resolution** (96 to 400, default 256: higher keeps more
+detail; about resolution² / 2 quads) and **Keep a high-detail copy (hidden)**. **Use as sculpting base** does the remesh
+again: after Undo, with another Resolution, or for a model you picked as a reference.
+
+The status line reports the result, for example "Sculpting base ready: remeshed to 32768 quads (2 subdivision levels)".
+Quad Remesh takes about 10 to 25 seconds on a typical model; the progress bar shows it and the window stays usable.
+
+Every Part an AI made carries a **provenance tag**: hover it in the Parts list and the tooltip ends with
+"AI: Hunyuan3D 2.1 (Tencent), Hugging Face, 2026-11-23, SculptForge 0.14.0 (sculpting base)". The tag names the public
+provider and model only, never your own server, a file or a key; it follows Duplicate, Split and linked copies, is saved
+in projects and kept in glTF, USD and OBJ exports; see
+[AI services and privacy](https://github.com/islandmed/SculptForge/blob/main/docs/ai-services.md#provenance-tag-on-ai-output).
 
 ### Pictures that work well
 
@@ -68,7 +116,7 @@ on a busy 10-core computer); the progress bar shows it and the window stays usab
 
 1. On the **From text** tab, type one object into the box, for example "a stylised dragon head with curled
    horns" or "a cartoon fox sitting".
-2. Pick **Hugging Face - free models**, **fal.ai**, **Meshy** or **ComfyUI - your server**. Text to 3D does
+2. Pick **Hugging Face - free models**, **fal.ai**, **Meshy**, **Hyper3D**, **Tripo** or **ComfyUI - your server**. Text to 3D does
    not work with **My generator command** or **Offline blockout**.
 3. Click **Generate 3D model**.
 
@@ -77,8 +125,10 @@ Which model runs depends on the service:
 | Service | Text-to-3D model |
 |---|---|
 | Hugging Face | Hunyuan3D 2 mini Turbo (Tencent), or Hunyuan3D 2 if you chose it in **Model**. Any other choice uses Turbo |
-| fal.ai | Hunyuan3D 3.1 Rapid (Tencent) |
+| fal.ai | Rodin 2.5 (Hyper3D) when it is the chosen **Model** (Rodin 2.5 or Rodin 2.5 Fast), otherwise Hunyuan3D 3.1 Rapid (Tencent) |
 | Meshy | Meshy's own text-to-3D model |
+| Hyper3D Rodin (direct) | Rodin Gen-2.5 at the chosen **Tier** |
+| Tripo (direct) | Tripo v3.1 (or v3.0), shape only |
 | ComfyUI | The text workflow you choose (the bundled `text-to-3d` uses FLUX.1 schnell and Hunyuan3D 2.1) |
 
 ## Services
@@ -99,14 +149,14 @@ This runs each model author's own public demo on Hugging Face's shared ZeroGPU h
 | Model | Notes |
 |---|---|
 | Hunyuan3D 2.1 (Tencent) | The default. Detailed shapes, about 20 seconds, no token needed |
-| TRELLIS.2 (Microsoft) | Best detail, MIT licence. Needs a free Hugging Face token |
+| TRELLIS.2 (Microsoft) | Best detail, MIT licence. Needs a Hugging Face PRO token (its free Space asks for more GPU time than a free account has); without one it stops and asks you to pick another model |
 | Hunyuan3D 2 mini Turbo (Tencent) | The fastest, about 6 seconds |
 | Hunyuan3D 2 (Tencent) | |
 | Stable Fast 3D (Stability AI) | Quick and simple, removes the background itself |
 
 If you never picked a model, SculptForge uses the default, so updates that change it reach you; a model you pick
-(and save) is kept. If you pick TRELLIS.2 without a token, Hunyuan3D 2.1 runs instead and the status line says
-"TRELLIS.2 needs a free Hugging Face token (Edit > Preferences > AI); used Hunyuan3D 2.1 instead."
+(and save) is kept. If you pick TRELLIS.2 without a token, nothing is sent and no other model runs: Generate 3D stops and says
+"TRELLIS.2 needs a Hugging Face PRO token (Edit > Preferences > AI). Pick another model, e.g. Hunyuan3D 2.1 or Stable Fast 3D."
 
 The Hunyuan3D models' licence doesn't cover use in the European Union, the United Kingdom or South Korea. The
 first time a Hunyuan3D model runs, a notice says so, and it stays in the **Model** picker's tooltip. See
@@ -120,15 +170,39 @@ When the allowance runs out you see "Hugging Face's free GPU time is used up for
 it to refill, or pick another model.
 
 > **Warning:** The Hunyuan3D models are under the Tencent Hunyuan Community License, which does not cover use
-> in the European Union, the United Kingdom or South Korea. If you work there, choose TRELLIS.2 (free token),
+> in the European Union, the United Kingdom or South Korea. If you work there, choose TRELLIS.2 (needs a Hugging Face PRO token),
 > Stable Fast 3D or a paid service. Each model has its own licence; read it before using results commercially.
 
-### fal.ai and Meshy (paid)
+### Recommended models
 
-- **fal.ai**: choose a **Model** (TRELLIS.2, Hunyuan3D 3.1 Pro, Hunyuan3D 3.1 Rapid or Meshy 6) or type any
-  fal model id into **Model id**. Paste your key from fal.ai/dashboard/keys into **API key**, or set
+Start from an image, then make it yours: a generated model is a starting point, and it lands as a clean base ready
+for your brushes. The top of the Generate 3D window lists the models worth starting with, each with what one generation costs, a line
+on what it is good at, and a **Get a key** button that opens the provider's own key page: **Tripo v3.1** (about
+$0.20 a picture, $0.10 a description; about two minutes a picture: fast and good all-round), TRELLIS.2, Hunyuan3D 3.1 and Rodin 2.5 through fal.ai, and the free
+Hugging Face models. Click one to choose it. All of it is optional and off with **Edit > Preferences > AI > Enable AI features**. The prices are the providers' list prices, read from their public pricing pages (the window shows the date) and can change;
+every paid generation is billed to your own account with the provider. A free model whose Space is switched off or
+slow to start says so there and is greyed out in the **Model** list, and Generate runs the first free model that is up.
+When a paid service can't be reached, the free models take over if you have allowed them (see below).
+
+### fal.ai, Meshy and Hyper3D (paid)
+
+- **fal.ai**: choose a **Model** (TRELLIS.2, Hunyuan3D 3.1 Pro, Hunyuan3D 3.1 Rapid, Meshy 6, Rodin 2.5 or
+  Rodin 2.5 Fast) or type any fal model id into **Model id**. Rodin 2.5 (Hyper3D) works from an image or a
+  description; SculptForge asks it for the shape only (GLB, no materials). Rodin 2.5 Fast is cheaper and
+  low poly (up to about 20K triangles), fine as a blockout before remeshing. Paste your key from fal.ai/dashboard/keys into **API key**, or set
   `FAL_KEY`.
 - **Meshy**: paste your key from meshy.ai (API settings) into **API key**, or set `MESHY_API_KEY`.
+- **Hyper3D Rodin (direct)**: Rodin Gen-2.5 on Hyper3D's own service, from an image or a description. Choose
+  a **Tier** (Extreme Low is the fastest; Extreme High costs more credits) and paste your key from the API
+  dashboard at hyper3d.ai into **API key**, then **Save settings**: the key goes into the system keychain. It
+  stays off until you add a key. Your image or description goes to Hyper3D (api.hyper3d.com) and nowhere else,
+  and SculptForge asks for the shape only (GLB, no materials). Basic API access (Creator plans) covers Extreme
+  Low and Low; the other tiers need Full access.
+
+- **Tripo (direct)**: Tripo v3.1 on Tripo's own service, from an image or a description, asked for the shape only
+  (the cheaper tier). Paste your key from developers.tripo3d.ai into **API key**, then **Save settings**: the key goes
+  into the system keychain. It stays off until you add a key, and your image or description goes to Tripo
+  (openapi.tripo3d.ai) and nowhere else.
 
 Generations are billed to your account with that service. Errors such as "The API key was rejected", "Out of
 credits on this account" or "Rate limited" come from the service.
@@ -146,6 +220,10 @@ sent anywhere else.
    connection**. A good answer looks like "Connected: ComfyUI 0.42.0 - NVIDIA GeForce RTX 4090 (24.0 GB)".
 4. Choose a **Workflow**: a bundled one, or **Other file (API format)...** for your own.
 5. Click **Generate 3D model**. The progress bar shows your place in ComfyUI's queue.
+
+ComfyUI gets your picture in its own proportions (a wide picture stays wide, with a little empty margin around the
+subject) at up to **Image size** 1024, 1536 or 2048 pixels on the longer side. The default is 1024; raise it if your
+GPU has the memory to spare.
 
 Bundled workflows:
 
@@ -169,10 +247,16 @@ For error messages and their fixes, see [Troubleshooting](troubleshooting.md#com
 
 ### My generator command
 
-Runs any command line on your computer: a local open-source model, a studio service, or a script that calls a
-cloud API. Type the command into the box. It must contain `{input}` (replaced with the image path) and
-`{output}` (replaced with the path to write, ending in `.glb`). Both are quoted for you, so don't add quotes.
-The command must write a GLB file to `{output}` and exit with status 0.
+Runs any command line on your computer: a local open-source model, a studio service, or a script that calls a cloud
+API. Type the command into the box. It must contain `{input}` (replaced with the image path) and `{output}` (replaced
+with the path to write, ending in `.glb`).
+
+Both are quoted for you, so don't add quotes. The command must write a GLB file to `{output}` and exit with status 0.
+
+If the command exits with a non-zero code but still wrote a GLB that loads, SculptForge imports it and says so in the
+status line ("Your generator exited with code 1 but wrote a mesh; it was imported."). If it wrote nothing usable, the
+error names the exit code (or the signal that stopped it) and the last line the command wrote to its error output; the
+last 20 lines go to the log (**Help > Copy log to clipboard**).
 
 The box starts with a command that runs SculptForge's own silhouette inflation, which is a quick way to check
 that the pipeline works:
@@ -224,10 +308,11 @@ run instantly. The same tools are in **Mesh > Generate 3D** as **Relief**, **Inf
 Generated meshes are a starting point. A typical next pass:
 
 1. Check the size of the remeshed result in the bar along the top (the triangle count). If the detail is too soft, divide once more
-   (<kbd>Ctrl</kbd>+<kbd>D</kbd>), or generate again with a higher **Resolution**. **Tool > Remesh** has Quad Remesh
-   (first) and Voxel Remesh for another pass.
+   (<kbd>Ctrl</kbd>+<kbd>D</kbd>) and **Project Detail from the high-detail copy**, or press **Use as sculpting base**
+   again with a higher **Resolution** (under **Advanced**) after Undo. **Tool > Remesh** has Quad Remesh (first) and Voxel Remesh for
+   another pass.
 2. Turn on **X** symmetry if the subject is symmetrical, and sculpt the forms with Clay Block, Move and Sharp Crease ([Sculpting and brushes](sculpting.md)).
-3. Save a project (<kbd>Ctrl</kbd>+<kbd>S</kbd>): generated scenes start untitled.
+3. Save a project (<kbd>Ctrl</kbd>+<kbd>S</kbd>).
 
 ## From scripts and agents
 
@@ -237,8 +322,11 @@ The same services are available as commands, in the console, `sculptforge-cli`, 
 # free, no token (Hunyuan3D 2.1 on Hugging Face, the default)
 sculptforge-cli -c 'image_to_3d path=hero.png; export_glb path=hero.glb'
 
-# TRELLIS.2, best detail, with a free Hugging Face token (without one, Hunyuan3D 2.1 runs and says so)
+# TRELLIS.2, best detail, with a Hugging Face PRO token (without one it stops and asks you to pick another model)
 HF_TOKEN=hf_... sculptforge-cli -c 'image_to_3d path=hero.png model=trellis-2; export_glb path=hero.glb'
+
+# keep a flat background plane the service made (removed by default; remove_flat_background does it later)
+sculptforge-cli -c 'image_to_3d path=hero.png remove_background=false; export_glb path=hero.glb'
 
 # voxel remesh instead of the default Quad Remesh
 sculptforge-cli -c 'image_to_3d path=hero.png remesh=voxel; export_glb path=hero.glb'
@@ -281,6 +369,9 @@ Without `service=`, commands use the settings you saved in the app. See
   (not for use in the EU, UK or South Korea); Stable Fast 3D uses the Stability AI Community License (free
   under US $1M annual revenue). Read the licence before commercial use.
 - With ComfyUI, the picture goes only to the server address you entered.
+- Before the first request to a hosted service (each Hugging Face Space family, fal.ai, Meshy, Hyper3D, Tripo, or a
+  ComfyUI on another computer), the panel says what is sent, where, and who pays, and nothing goes until you press
+  **Allow**. See [What leaves your computer](interface.md#what-leaves-your-computer).
 
 The full table of what is sent where is in `docs/ai-services.md` in the SculptForge repository.
 

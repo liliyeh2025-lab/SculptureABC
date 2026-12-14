@@ -11,23 +11,20 @@ run ui_look look=forge scheme=tokyo_night layout=sculptforge
 run open path=assets/demo/lion-head.glb
 wait_idle 20
 wait 0.5
-shot wn-new-look
 
 # Native Wayland: the interface at 1:1, sharp (the same look).
-shot wn-wayland
 
 # Clearer memberships: the card in the look's colours.
 support_card first_run
 wait_idle
 wait 1.5
-shot wn-memberships
 key escape
 wait 0.4
 
-# Full alphas: Clay Slab (a custom brush) with the Square alpha at Focal Shift -100 stamps square-cornered slabs.
+# Full alphas: Clay Slab (a custom brush) with the Square alpha at Falloff -100 stamps square-cornered slabs.
 run new_sphere subdivisions=6
 wait_idle 20
-run ui_look look=forge scheme=tokyo_night layout=zbrush   # (the palette bar has Help for the clicks below)
+run ui_look look=forge scheme=tokyo_night layout=classic   # (the palette bar has Help for the clicks below)
 click "Help##palette.help"
 click "What's New##help.whats_new"
 wait 0.5
@@ -48,13 +45,11 @@ stroke 0.50 0.62 0.50 0.62
 stroke 0.68 0.62 0.68 0.62
 hover_window 0.95 0.5
 wait_idle 20
-shot wn-full-alpha
 
 # Benchmark your machine: Help > Benchmark's start window.
 click "Help##palette.help"
 click "Benchmark (proof mode)##help.benchmark"
 wait 0.5
-shot wn-benchmark
 click "Benchmark (proof mode)/Cancel"
 wait 0.3
 
@@ -64,7 +59,6 @@ wait_idle 20
 click "Help##palette.help"
 click "What's New##help.whats_new"
 wait 1
-shot wn-whats-new
 key escape
 wait 0.4
 
@@ -77,7 +71,6 @@ double_click "Library/Starter meshes"
 wait_idle 60
 hover_window 0.9 0.6
 wait 0.5
-shot wn-starter-meshes
 key escape
 wait 0.4
 
@@ -85,6 +78,27 @@ wait 0.4
 click "Clay##brush.clay"
 click "Brush##palette.brush"
 wait 0.5
-shot wn-brush-settings
 key escape
-# (images/wn-first-sculpt.jpg is cut from images/first-sculpt/12-render.jpg, the lesson's own Save Render.)
+# 0.11.12 Stencil (#155): a dense sphere (328K triangles) sculpted through a Cobblestone stencil; the overlay, then the stencil hidden.
+run new_sphere subdivisions=7
+wait_idle 20
+key f
+click "X##transform.symmetry_x"
+expect_value symmetry_x == 0
+click "Standard##brush.standard"
+run brush_set_alpha name=cobblestone
+run stencil_load alpha=true reset=true
+run brush_set_alpha name=round
+run stencil_set size=0.6 angle=12 opacity=0.45
+stroke 0.2 0.35 0.8 0.35
+stroke 0.2 0.45 0.8 0.45
+stroke 0.2 0.55 0.8 0.55
+stroke 0.2 0.65 0.8 0.65
+hover_window 0.9 0.6
+wait 0.5
+shot wn-stencil-overlay
+run stencil_set visible=false
+wait 0.5
+shot wn-stencil
+run stencil_clear
+

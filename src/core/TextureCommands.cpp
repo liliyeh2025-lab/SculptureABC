@@ -4,7 +4,7 @@
 // Commands for texture painting (core/Texture.h) and automatic UVs (core/AutoUv.h), plus the texture side
 // of the paint_layer_* commands.
 #include "core/AutoUv.h"
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/Texture.h"
 #include "core/TextureTransfer.h"
 #include "core/Undo.h"
@@ -49,7 +49,7 @@ std::string blendList() {
 
 std::string layerName(const PaintTexture& t, int i) { return i < 0 ? std::string("Base") : t.layers[size_t(i)].name; }
 
-// The layer named by "layer" or "index" (as the polypaint commands), the active one by default; -2 + error if none.
+// The layer named by "layer" or "index" (as the vertex paint commands), the active one by default; -2 + error if none.
 int layerArg(const PaintTexture& t, const Args& a, std::string& error) {
     if (a.contains("layer")) {
         const std::string name = argString(a, "layer");
@@ -69,8 +69,8 @@ int layerArg(const PaintTexture& t, const Args& a, std::string& error) {
     return t.activeLayer >= -1 && t.activeLayer < int(t.layers.size()) ? t.activeLayer : -1;
 }
 
-const char* kNoUvs = "The Part has no UVs: run Auto UV first (Tool > Texture Map > Auto UV, or uv_auto)";
-const char* kNoTexture = "The Part has no texture: create one first (Tool > Texture Map > New, or texture_create)";
+const char* kNoUvs = "The Part has no UVs: run Auto UV first (Tool > Texture Image > Auto UV, or uv_auto)";
+const char* kNoTexture = "The Part has no texture: create one first (Tool > Texture Image > New, or texture_create)";
 
 } // namespace
 
@@ -100,6 +100,7 @@ CommandResult textureLayerCommand(Document& doc, const std::string& verb, const 
         return {true, "Painting on texture layer " + layerName(cur, i)};
     }
     if (verb == "add") {
+        if (const std::string why = textureSizeProblem(cur.width, int(cur.layers.size()) + 1); !why.empty()) return {false, why};
         BlendMode blend = BlendMode::Normal;
         if (a.contains("blend") && !parseBlendMode(argString(a, "blend"), blend))
             return {false, "Unknown blend mode (use " + blendList() + ")"};
@@ -141,6 +142,7 @@ CommandResult textureLayerCommand(Document& doc, const std::string& verb, const 
                           (l.visible ? "" : ", hidden") + (l.locked ? ", locked" : "")};
     }
     if (verb == "duplicate") {
+        if (const std::string why = textureSizeProblem(cur.width, int(cur.layers.size()) + 1); !why.empty()) return {false, why};
         UndoRecord r = captureTexture(m, "Duplicate Texture Layer");
         const int at = duplicateTextureLayer(*m.texture, i);
         finishTextureUndo(r, m);
@@ -216,7 +218,7 @@ void registerTextureCommands(CommandRegistry& reg) {
                  const int res = a.contains("resolution") ? int(argNumber(a, "resolution", kDefaultTextureSize))
                                  : doc.mesh.texture                ? std::max(doc.mesh.texture->width, doc.mesh.texture->height)
                                                                    : kDefaultTextureSize;
-                 if (!computeAutoUv(doc.mesh.positions, doc.mesh.triangles, res, result, err)) return {false, err};
+                 if (!computeAutoUv(doc.mesh.positions, doc.mesh.triangles, res, result, err, {}, autoUvQuadMates(doc.mesh))) return {false, err};
                  Mesh m = doc.mesh;
                  const std::string note = setUvsKeepingTexture(m, std::move(result.uvs), argBool(a, "keep_texture", true));
                  doc.replaceMeshUndoable(std::move(m), "Auto UV");
@@ -227,8 +229,8 @@ void registerTextureCommands(CommandRegistry& reg) {
              "Give the active Part a texture to paint into (texture painting on its UVs: the colour resolution "
              "comes from the texture, not the mesh). The Paint brush, fills and paint layers then work on the texture. "
              "Needs UVs (uv_auto makes them). Replaces an existing texture (undoable).",
-             {{"size", T::String, "1024, 2048 (default), 4096 or 8192 (or 1k, 2k, 4k, 8k).", false},
-              {"from_polypaint", T::Bool, "Start from the Part's vertex paint instead of white. Default false.", false}},
+             {{"size", T::String, "1024, 2048 (default), 4096, 8192 or 16384 (or 1k, 2k, 4k, 8k, 16k). 16K needs a card and memory for it (see the guide).", false},
+              {"from_vertexpaint", T::Bool, "Start from the Part's vertex paint instead of white. Default false.", false}},
              [](Document& doc, const Args& a) -> CommandResult {
                  Mesh& m = doc.mesh;
                  if (m.triangleCount() == 0) return {false, "There is no mesh to paint"};
@@ -236,11 +238,12 @@ void registerTextureCommands(CommandRegistry& reg) {
                  std::string sizeText = argString(a, "size", "");
                  if (sizeText.empty() && a.contains("size")) sizeText = std::to_string(int(argNumber(a, "size", 2048)));
                  const int size = sizeText.empty() ? kDefaultTextureSize : parseTextureSize(sizeText);
-                 if (!size) return {false, "size must be 1024, 2048, 4096 or 8192"};
+                 if (!size) return {false, "size must be 1024, 2048, 4096, 8192 or 16384 (16k)"};
+                 if (const std::string why = textureSizeProblem(size, 0); !why.empty()) return {false, why};
                  UndoRecord r = captureTexture(m, "New Texture");
                  m.texture = makeTexture(size, size);
                  m.paintToTexture = true;
-                 if (argBool(a, "from_polypaint", false) && m.hasColors()) polypaintToTexture(m);
+                 if (argBool(a, "from_vertexpaint", false) && m.hasColors()) vertexpaintToTexture(m);
                  m.facesDirty = true;
                  finishTextureUndo(r, m);
                  doc.undo.push(std::move(r));
@@ -266,7 +269,7 @@ void registerTextureCommands(CommandRegistry& reg) {
              {{"target", T::String, "vertex or texture.", true}},
              [](Document& doc, const Args& a) -> CommandResult {
                  const std::string t = argString(a, "target");
-                 if (t == "vertex" || t == "vertices" || t == "polypaint") {
+                 if (t == "vertex" || t == "vertices" || t == "vertexpaint") {
                      doc.mesh.paintToTexture = false;
                      return {true, "Painting goes into the vertices (vertex paint)"};
                  }
@@ -277,29 +280,53 @@ void registerTextureCommands(CommandRegistry& reg) {
                  return {true, "Painting goes into the " + sizeLabel(*doc.mesh.texture) + " texture"};
              }});
 
-    reg.add({"texture_from_polypaint",
+    reg.add({"texture_ignore_vertex_color",
+             "Leave the Part's vertex colours out wherever it has a texture (the viewport and glTF): they multiply the "
+             "texture's colour otherwise, so a texture baked from the vertex paint (texture_from_vertexpaint) shows twice as "
+             "dark. Off is how it has always been. Saved in the project; undoable. Without `ignore`, reports the setting.",
+             {{"ignore", T::Bool, "true to ignore the vertex colours while the Part has a texture, false to multiply them in.", false}},
+             [](Document& doc, const Args& a) -> CommandResult {
+                 Mesh& m = doc.mesh;
+                 if (!hasTexture(m)) return {false, kNoTexture};
+                 const bool now = m.texture->ignoreVertexColor;
+                 if (!a.contains("ignore"))
+                     return {true, std::string("Vertex colours are ") + (now ? "ignored" : "multiplied in") + " where the Part has a texture"};
+                 const bool ignore = argBool(a, "ignore", now);
+                 if (ignore == now) return {true, std::string("Vertex colours stay ") + (now ? "ignored" : "multiplied in")};
+                 UndoRecord r = captureTexture(m, "Texture: Ignore Vertex Colour");
+                 m.texture->ignoreVertexColor = ignore;
+                 m.texture->markAllDirty();
+                 finishTextureUndo(r, m);
+                 doc.undo.push(std::move(r));
+                 doc.modified = true;
+                 return {true, std::string("Vertex colours are ") + (ignore ? "ignored" : "multiplied in") + " where the Part has a texture"};
+             }});
+
+    reg.add({"texture_from_vertexpaint",
              "Bake the Part's vertex paint (vertex colours, all paint layers composited) into the active texture layer "
              "(undoable). Creates a 2K texture when there is none.",
-             {{"size", T::String, "Size for a new texture: 1024, 2048, 4096 or 8192. Default 2048.", false}},
+             {{"size", T::String, "Size for a new texture: 1024, 2048, 4096, 8192 or 16384 (16k). Default 2048.", false}},
              [](Document& doc, const Args& a) -> CommandResult {
                  Mesh& m = doc.mesh;
                  if (!m.hasUvs()) return {false, kNoUvs};
                  if (!m.hasColors()) return {false, "The Part has no vertex paint to convert"};
                  const int size = parseTextureSize(argString(a, "size", "2048"));
-                 if (!size) return {false, "size must be 1024, 2048, 4096 or 8192"};
+                 if (!size) return {false, "size must be 1024, 2048, 4096, 8192 or 16384 (16k)"};
+                 if (!hasTexture(m))
+                     if (const std::string why = textureSizeProblem(size, 0); !why.empty()) return {false, why};
                  UndoRecord r = captureTexture(m, "Vertex Paint to Texture");
                  if (!hasTexture(m)) {
                      m.texture = makeTexture(size, size);
                      m.facesDirty = true;
                  }
                  m.paintToTexture = true;
-                 polypaintToTexture(m);
+                 vertexpaintToTexture(m);
                  finishTextureUndo(r, m);
                  doc.undo.push(std::move(r));
                  return {true, "Vertex Paint baked into the " + sizeLabel(*m.texture) + " texture"};
              }});
 
-    reg.add({"polypaint_from_texture",
+    reg.add({"vertexpaint_from_texture",
              "Set the vertex paint (the active paint layer) of every vertex to the texture's colour under it (undoable). "
              "Detail finer than the mesh is lost; vertices on UV seams average their sides.",
              {},
@@ -315,7 +342,7 @@ void registerTextureCommands(CommandRegistry& reg) {
                      r.label = "Texture to Vertex Paint";
                      r.mesh = std::make_unique<Mesh>(m);
                  }
-                 textureToPolypaint(m);
+                 textureToVertexPaint(m);
                  doc.undo.push(std::move(r));
                  doc.modified = true;
                  return {true, "Texture copied into the vertex paint of " + std::to_string(m.vertexCount()) + " vertices"};
@@ -329,22 +356,20 @@ void registerTextureCommands(CommandRegistry& reg) {
                  const std::string path = argString(a, "path");
                  if (path.empty()) return {false, "Give a path"};
                  std::string err;
-                 if (!textureImage(*doc.mesh.texture).savePng(path, err)) return {false, err};
+                 if (!saveTexturePng(*doc.mesh.texture, path, err)) return {false, err};
                  return {true, "Saved the " + sizeLabel(*doc.mesh.texture) + " texture to " + path};
              }});
 
     reg.add({"texture_import",
-             "Load an image (PNG, JPEG, TGA, ...) as the active Part's texture (undoable; its layers are replaced). "
+             "Load an image (PNG, JPEG, TGA, ...) as the active Part's texture (undoable; its layers are replaced; up to 16384 pixels, a PNG is read row by row). "
              "The image is laid on the UVs as it is (v = 0 at the bottom of the image).",
              {{"path", T::String, "Image path (UTF-8).", true}},
              [](Document& doc, const Args& a) -> CommandResult {
                  Mesh& m = doc.mesh;
                  if (!m.hasUvs()) return {false, kNoUvs};
-                 Image img;
                  std::string err;
-                 if (!Image::load(argString(a, "path"), img, err)) return {false, err};
                  auto tex = makeTexture(1, 1);
-                 if (!loadTextureImage(*tex, img, err)) return {false, err};
+                 if (!loadTextureFile(*tex, argString(a, "path"), err)) return {false, err};
                  UndoRecord r = captureTexture(m, "Import Texture");
                  m.texture = std::move(tex);
                  m.paintToTexture = true;

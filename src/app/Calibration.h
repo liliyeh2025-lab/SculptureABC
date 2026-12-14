@@ -13,6 +13,7 @@
 #pragma once
 
 #include "core/HardwareProfile.h"
+#include "render/GL.h"
 
 #include <string>
 
@@ -20,6 +21,9 @@ namespace sf {
 
 // Fills the GPU fields of `info` from the current OpenGL context (and the machine's, through probeSystem).
 void probeHardware(HardwareInfo& info);
+// Free video memory now (MB), with the extension probeHardware found (`vramSource`: GL_NVX_gpu_memory_info or
+// GL_ATI_meminfo); 0 = unknown. One glGetIntegerv: cheap enough for the memory guard's once-a-second look.
+uint64_t queryFreeVideoMemoryMB(const std::string& vramSource);
 
 class Calibrator {
 public:
@@ -46,7 +50,9 @@ private:
 };
 
 // GPU time of each frame through GL timer queries (GL_TIME_ELAPSED), read a few frames later so the CPU never
-// waits for the GPU. Unavailable (available() false) where the driver has no timer queries.
+// waits for the GPU: a fence after each query says when it is done (asking the query itself, even only whether it
+// is available, waited for the whole frame's GPU work on Mesa's Apple driver: CPU and GPU took turns). Unavailable
+// (available() false) where the driver has no timer queries.
 class GpuFrameTimer {
 public:
     bool available();          // loads the entry points on first use (needs the context)
@@ -58,14 +64,23 @@ public:
 private:
     static constexpr int kSlots = 4;
     unsigned queries_[kSlots] = {};
+    GLsync fences_[kSlots] = {}; // signalled when the slot's query is done
     uint64_t frames_[kSlots] = {};
     bool pending_[kSlots] = {};
     int next_ = 0, active_ = -1;
     bool loaded_ = false, ok_ = false;
 };
 
+// SF_HW_SIMULATE=floor: the floor tier's 4 threads for the shared pool (true), before anything uses it; else false.
+bool applyFloorThreadCount();
 // Sets the shared thread pool's size from the cached profile (call before any brush work; core/ThreadPool.h).
 void applyCachedThreadCount();
+// Before SDL_Init: the graphics card chosen in Preferences > Performance (Auto = the fastest discrete one), through the
+// platform's mechanism (core/HardwareTier.h applyGpuChoice). If the last start with a choice never got its GL context
+// (a marker file is left), this start uses the system's choice and returns a message saying so; else "".
+std::string applyCachedGpuChoice();
+// The GL context and renderer started: the choice worked (the marker goes).
+void gpuChoiceStarted();
 
 // Calibrates now, blocking (about 2-3 s; quick: about 1 s). Needs a current OpenGL context.
 HardwareProfile calibrateNow(bool quick, const ProfileOverrides& overrides, const ProfileTier* previous = nullptr);

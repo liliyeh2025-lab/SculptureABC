@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <string>
+#include <vector>
 
 using namespace sf;
 
@@ -116,6 +117,41 @@ TEST(pen_pressure_tracker_guards_stroke_start) {
     CHECK(near(t.raw(), 1.0f));
 }
 
+TEST(stamp_pressure_keeps_the_drag_strength_at_the_lift) {
+    // #146: Drag Stamp / Slide Stamp re-press the stamp at every move with the pressure then. The samples a pen
+    // sends as it lifts fall to 0, and the stamp went weak or vanished at release. Each feed, as the app gets it
+    // (pressure samples through PenPressureTracker, then the curve, then StampPressure::hold):
+    const PressureCurve curve = PressureCurve::soft();
+    auto drag = [&](const std::vector<float>& samples, bool touchUpFirst) {
+        PenPressureTracker t;
+        StampPressure held;
+        held.reset();
+        t.touchDown();
+        float last = 0.0f;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            if (touchUpFirst && i + 1 == samples.size()) t.touchUp(); // Wintab: the packet with the tip up carries 0
+            t.sample(samples[i]);
+            t.motion();
+            last = held.hold(curve.apply(t.pressure()));
+        }
+        return last;
+    };
+    const float firm = curve.apply(0.8f);
+    // Windows Ink (SDL pen events): the pressure ramps down over the last samples, then PEN_UP.
+    CHECK(near(drag({0.2f, 0.6f, 0.8f, 0.8f, 0.8f, 0.5f, 0.2f, 0.05f, 0.0f}, false), firm));
+    // Wintab: the driver's last packet has the tip up and pressure 0, and the mouse moves with it.
+    CHECK(near(drag({0.8f, 0.8f, 0.8f, 0.3f, 0.0f}, true), firm));
+    // Linux (libinput / X11 via SDL): the pressure axis reports 0 before the tip-up event.
+    CHECK(near(drag({0.8f, 0.8f, 0.01f, 0.0f}, false), firm));
+    // A drag that presses harder as it goes gets stronger (the stamp follows the pen up, never down).
+    CHECK(near(drag({0.1f, 0.4f, 0.9f}, false), curve.apply(0.9f)));
+    // A new drag starts afresh.
+    StampPressure held;
+    CHECK(near(held.hold(0.9f), 0.9f));
+    held.reset();
+    CHECK(near(held.hold(0.3f), 0.3f));
+}
+
 TEST(pen_cursor_mouse_mode_moves_relatively) {
     // Pen mode: the cursor is where the pen is.
     PenCursor c;
@@ -218,6 +254,45 @@ TEST(tablet_settings_mouse_mode_round_trip) {
     CHECK(!d.mouseMode);
 }
 
+TEST(tablet_settings_view_speed_round_trip) {
+    TabletSettings t;
+    CHECK(near(t.viewSpeed, 1.0f)); // the pen navigates as the mouse until turned down
+    t.viewSpeed = 0.4f;
+    TabletSettings back;
+    fromJson(toJson(t), back);
+    CHECK(near(back.viewSpeed, 0.4f));
+    Json j;
+    std::string err;
+    CHECK(Json::parse(R"({"viewSpeed":0})", j, err)); // out of range: clamped, the view still moves
+    TabletSettings d;
+    fromJson(j, d);
+    CHECK(near(d.viewSpeed, 0.1f));
+}
+
+TEST(tablet_settings_classic_pen_timing_round_trip) {
+    TabletSettings t;
+    CHECK(!t.classicTiming); // the new timing by default
+    t.classicTiming = true;
+    TabletSettings back;
+    fromJson(toJson(t), back);
+    CHECK(back.classicTiming);
+    TabletSettings old; // ui.json from before the setting: off
+    fromJson(Json::object(), old);
+    CHECK(!old.classicTiming);
+}
+
+TEST(tablet_settings_palm_rejection_round_trip) {
+    TabletSettings t;
+    t.palmRejection = !t.palmRejection; // (on for Android, off elsewhere: either way it follows the file)
+    TabletSettings back;
+    fromJson(toJson(t), back);
+    CHECK(back.palmRejection == t.palmRejection);
+    TabletSettings old; // ui.json from before the setting: the platform's default
+    const bool def = old.palmRejection;
+    fromJson(Json::object(), old);
+    CHECK(old.palmRejection == def);
+}
+
 // A pen without a pressure axis (Windows Ink off) sends 0 while touching: after a few motions it draws at full
 // pressure instead of never starting the stroke; a pen with pressure never does.
 TEST(pen_pressure_tracker_no_pressure_axis) {
@@ -248,6 +323,59 @@ TEST(pen_pressure_tracker_no_pressure_axis) {
     PenPressureTracker hover;
     for (int i = 0; i < 3 * PenPressureTracker::kSilentMotions; ++i) hover.motion();
     CHECK(!hover.noPressure()); // hovering never counts
+}
+
+// A sample that lost its value keeps the last pressure: never NaN or infinity; with holdLostZero (Linux: SDL's X11
+// valuators left out, its Wayland hover distance) not a 0 while the tip still presses. Lifting still reaches 0.
+TEST(pen_pressure_tracker_keeps_lost_samples) {
+    PenPressureTracker t;
+    t.holdLostZero = true;
+    t.touchDown();
+    CHECK(t.sample(0.0f)); // touching, not pressing yet: a real 0
+    CHECK(t.sample(0.4f));
+    CHECK(!t.sample(0.0f)); // the stroke already pressed: the X11 / Wayland gap
+    CHECK(near(t.raw(), 0.4f));
+    CHECK(!t.sample(-0.0001f));
+    CHECK(!t.sample(std::nanf("")));
+    CHECK(!t.sample(INFINITY));
+    CHECK(near(t.raw(), 0.4f));
+    CHECK(t.sample(0.01f)); // a light touch is pressure, not a gap
+    CHECK(near(t.raw(), 0.01f));
+    t.touchUp();
+    CHECK(t.sample(0.0f)); // lifted: 0 is real
+    CHECK(near(t.raw(), 0.0f));
+    t.reset();
+    CHECK(t.holdLostZero); // (the platform's, not the pen's)
+
+    PenPressureTracker w; // Windows and macOS: a 0 while touching is the pen's (the lift's last samples, #146)
+    w.touchDown();
+    w.sample(0.5f);
+    CHECK(w.sample(0.0f));
+    CHECK(near(w.raw(), 0.0f));
+    CHECK(!w.sample(INFINITY));
+}
+
+TEST(pen_diagnostics_report) {
+    PenDiagnostics d;
+    std::string r = penReport({{"SDL", "3.4.18"}, {"Video driver", "wayland"}}, d);
+    CHECK(r.find("SDL: 3.4.18\n") == 0);
+    CHECK(r.find("Video driver: wayland") != std::string::npos);
+    CHECK(r.find("Last pressure: none yet") != std::string::npos);
+    d.motion = 12;
+    d.lostSamples = 3;
+    d.wheel = 7;
+    d.wheelPenInRange = 2;
+    d.fingers = 4;
+    d.touchDown();
+    d.sampled(0.25f, true);
+    d.sampled(0.75f, true);
+    d.sampled(0.0f, false); // hovering: not the stroke's
+    r = penReport({}, d);
+    CHECK(r.find("motion 12,") != std::string::npos);
+    CHECK(r.find("Lost pressure samples: 3") != std::string::npos);
+    CHECK(r.find("View input: wheel 7 (pen in range 2), finger touches 4, pinches 0") != std::string::npos);
+    CHECK(r.find("Last pressure: 0.000") != std::string::npos);
+    CHECK(r.find("Last stroke's pressure: 0.250 to 0.750") != std::string::npos);
 }
 
 TEST(tablet_hotplug_notes) {

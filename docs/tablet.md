@@ -14,6 +14,9 @@ Open **Preferences > Tablet** to check the pen and tune it:
   in its own mouse mode (Wacom: Mapping > Mode > Mouse; XP-Pen and Huion: Relative / Mouse mode). While the pen is
   in range SculptForge draws the arrow at the brush and hides the system's, which sits where the pen is on the
   tablet; clicks land at the arrow. Off (pen mode, the default): the cursor is where the pen is.
+- **View speed**: how far the pen turns, pans and zooms the view per pixel, 0.10 to 2.00; 1.00 (the default) moves
+  it as the mouse does. A tablet spreads its whole area over the screen, so a short pen movement crosses many
+  pixels: if orbiting with the pen spins the model too fast, turn it down. The mouse keeps its own speed.
 - **Pressure meter**: the pressure the tablet reports, and what brushes get after the curve below.
 - **Draw-test area**: draw in it with the pen; the stroke is as thick as the brush pressure and the line along
   the bottom plots the pressure along the stroke. Good for checking a light touch and a full press.
@@ -25,8 +28,7 @@ Open **Preferences > Tablet** to check the pen and tune it:
 - **Tilt**: shown when the pen reports it (brushes don't use it yet).
 - **Eraser** and the **side buttons**, below.
 
-Settings are kept with the UI configuration: **Store Config (Ctrl+Shift+I)** saves them (as in ZBrush, nothing
-is saved automatically).
+Settings are kept with the preferences: they save themselves.
 
 ## Eraser and side buttons
 
@@ -37,7 +39,7 @@ is saved automatically).
 | Upper side button | **Invert (Alt)** while held | same |
 | Third button (e.g. Wacom Pro Pen 3D) | **Pan view** | same |
 
-The defaults follow the usual ZBrush setup: Alt on the pen to carve without reaching for the keyboard, and
+The defaults follow the usual classic setup: Alt on the pen to carve without reaching for the keyboard, and
 right-click to turn the model. Invert and Smooth act exactly like holding Alt or Shift, so Alt + click on
 another Part selects it and Alt + drag on the background pans. Rotate view and Pan view: hold the button
 and move the pen above the tablet (or drag with the tip down).
@@ -67,6 +69,15 @@ a screen and set the pen buttons; on X11 the xf86-input-wacom driver and `xsetwa
 that pressure arrives at all, run `libinput debug-events` and look for `TABLET_TOOL_AXIS` lines with a
 `pressure` value.
 
+The Linux packages (AppImage, tarball, Flatpak) carry SDL 3.4.18, and the AUR package needs that version of the
+system's SDL or later: before SDL 3.4 a Wayland pen counted as a new pen each time it came into range, and its
+eraser end drew as the tip. SDL draws through XWayland when the compositor lacks the fifo-v1 protocol;
+**Preferences > Tablet > Troubleshooting details** says which (Video driver: wayland or x11), and starting
+SculptForge with `SDL_VIDEO_DRIVER=wayland` uses Wayland anyway. SDL sends each pen sample's motion before its
+pressure (on every platform); the stroke waits for that pressure, so a dab never gets the sample before's. On Linux
+a sample that lost its pressure (SDL's X11 pens report 0 when a motion's valuators leave pressure out, its Wayland
+pens 0 for a frame that also carries a hover distance) keeps the last value while the tip touches.
+
 ## Hot-plugging
 
 A tablet plugged in while SculptForge runs works at once: SDL finds a new pen at its first proximity, and the
@@ -76,6 +87,13 @@ releases the buttons it held, so no Alt stays down. On Windows the Wintab contex
 is added. The logic is `TabletHotplug` in `core/Tablet.h`.
 
 ## Troubleshooting
+
+**Preferences > Tablet > Troubleshooting details** lists the SDL version, the video driver (wayland, x11, windows,
+cocoa), how SculptForge was installed, the pen's events since launch, lost pressure samples, the system's own mouse
+events while the pen was in range, and the last stroke's pressure range. **Copy details** puts it on the clipboard
+for a bug report. **Classic pen timing** there (off by default) brings back the pen timing of 0.11.15 and before:
+strokes don't wait for a sample's pressure and no lost sample is held. Turn it on only if pressure feels worse
+with your tablet since 0.11.16, and send the details.
 
 - **No pressure** (the meter stays at 1.00 or never moves): the system doesn't pass pressure on. On Windows
   turn Windows Ink on (above); on Linux check `libinput debug-events`. A pen that never reports pressure
@@ -107,7 +125,7 @@ The settings and the curve are in `src/core/Tablet.h` (unit tests: `tests/test_t
 handling and the preferences panel in `src/app/Tablet.cpp`. UI tests drive a simulated pen with real SDL pen
 events plus the mouse events SDL 3.2 synthesizes from them (which the app ignores: it makes the pen's mouse events
 itself, `App::penMouseEvents`): `pen_stroke`, `pen_drag_item`, `pen_button`, `pen_hover`, `pen_enter`, `pen_drag`,
-`pen_pressure`, `pen_out`, `pen_new`, `pen_lost`, `pen_stream`, `sdl_pen_mouse`, `tablet_plug` and `tablet_unplug`
+`pen_pressure`, `pen_tap`, `pen_out`, `pen_new`, `pen_lost`, `pen_stream`, `sdl_pen_mouse`, `tablet_plug` and `tablet_unplug`
 (documented in `src/app/UiTest.cpp`); `tests/ui/pen_ui_windows.sfui` replays #95 (pen taps on brushes, out of
 range and back, a second brush, back to the canvas) for Windows Ink, a Huion-style pen + mouse stream, SDL's stuck
 pen state and Wintab-style mouse input; `tests/ui/tablet.sfui`

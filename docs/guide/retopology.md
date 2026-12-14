@@ -1,22 +1,27 @@
 # Quad retopology and detail projection
 
-**Quad Remesh** rebuilds a sculpt as clean, all-quad topology whose edge loops follow the forms, like ZBrush's
-ZRemesher. **Project All** then moves a mesh onto the surface of other Parts, so the detail of the original
-sculpt comes back onto the new topology, like ZBrush's Project All. Together they turn a dense, messy sculpt
+![A lion bust after Quad Remesh: 5,000 quads whose loops follow the mane, shown with Wire](images/qremesh.jpg)
+
+> **In short:**
+> - **Quad Remesh** rebuilds a sculpt as clean quads whose loops follow the forms.
+> - Quad Remesh Guides put an edge loop exactly where you draw.
+> - **Project Detail** brings the original sculpt's detail onto the new topology.
+
+**Quad Remesh** rebuilds a sculpt as clean, all-quad topology whose edge loops follow the forms.
+**Project Detail** then moves a mesh onto the surface of other Parts, so the detail of the original
+sculpt comes back onto the new topology. Together they turn a dense, messy sculpt
 (a voxel remesh, a scan, an AI-generated model) into a light quad mesh you can divide, sculpt on, unwrap and
 animate.
-
-![A lion bust after Quad Remesh: 5,000 quads whose loops follow the mane, shown with Wire](images/qremesh.jpg)
 
 ## The usual workflow
 
 1. Select the sculpt and open **Tool > Remesh** (the same Quad Remesh controls are also under **Tool > Geometry**).
    Under **Quad Remesh**, turn on **Keep Original**.
-2. Set **Target Polygons** (for example 5000) and click **Quad Remesh**. It runs in the background: a progress bar
+2. Set **Target Quads** (for example 5000) and click **Quad Remesh**. It runs in the background: a progress bar
    replaces the button, and **Cancel** stops it. The result replaces the Part, and the sculpt as it was is
    kept as a hidden Part called "*name* Original" right below it.
-3. Divide the new mesh two or three times (**Tool > Geometry > Subdivide**, <kbd>Ctrl</kbd>+<kbd>D</kbd>).
-4. Show the original again (the eye in **Tool > Parts**) and click **Project All** under **Tool > Parts >
+3. Add two or three levels to the new mesh (**Tool > Geometry > Add Level**, <kbd>Ctrl</kbd>+<kbd>D</kbd>).
+4. Show the original again (the eye in **Tool > Parts**) and click **Project Detail** under **Tool > Parts >
    Project**. The divided quads snap onto the sculpt and take its vertex paint.
 5. Hide or delete the original. You now have the same sculpt on clean quads.
 
@@ -32,49 +37,51 @@ Both steps are single undo steps (<kbd>Ctrl</kbd>+<kbd>Z</kbd>).
 |---|---|
 | **Quad Remesh** | Starts the retopology. The status line reports the result and its quality, e.g. "Quad Remesh: 5072 quads from 47214 triangles (100% quads) in 6.5 s. Quality: 260 poles (141 x3, 113 x5, 6 other), corners 8.5 deg off square, distance to the sculpt 0.106% mean / 1.27% max of its size" |
 | **Method** | **Quad Remesh 2** (the default): the whole layout is solved at once as an integer grid, so poles appear only where the form needs them and loops run unbroken. **Legacy**: the method of SculptForge 0.9, kept for comparison and for closed guide loops |
-| **Target Polygons** | About how many quads to make (100 to 200,000 on the slider, more from scripts). The result is usually within 5% of it |
-| **Half / Same / Double** | Set the target to half, the same as or twice the Part's current polygon count |
-| **Adaptive Size** | 0 makes quads all about the same size. Higher values make smaller quads where the surface curves and bigger ones on flat areas, for the same total |
-| **Keep Groups** | Edge loops run exactly along the face group borders, and the result keeps the face groups |
-| **Detect Edges** | Hard edges get an edge loop, so boxes and bevels stay crisp (on by default). Quad Remesh 2 takes faces meeting at more than about 60 degrees along a line at least a few quads long (a scan's or a sculpt's deep creases are left to the flow); the legacy method any edge over 50 degrees |
+| **Target Quads** | About how many quads to make (16 to 200,000 on the slider, more from scripts; the slider is finer at the low end). The result is usually within 5% of it. Below 100 the count is only a rough guide (the layout does not always grow with the number): a box takes 16 quads and a ball about 18, but a head or a creature blockout needs 60 to 130 for a clean, closed layout that stays close to your shape, and when yours would not hold at the number you set, Quad Remesh raises it step by step (at most to 140) until it does and the status line says "Target Quads 40 raised to 68" |
+| **50% / 100% / 200%** | **100%** sets the target to the Part's current polygon count. **50%** halves the Target and **200%** doubles it, click after click (50,000, 25,000, 12,500...); until the Target has been set, the first click starts from the Part's polygon count. The target stops at 16 and 2,000,000, and the status line says so |
+| **Size Variation** | 0 makes quads all about the same size. Higher values make smaller quads where the surface curves and bigger ones on flat areas, for the same total |
+| **Follow Face Groups** | Edge loops run exactly along the face group borders, and the result keeps the face groups |
+| **Keep Hard Edges** | Hard edges get an edge loop, so boxes and bevels stay crisp (on by default). Quad Remesh 2 takes faces meeting at more than about 60 degrees along a line at least a few quads long (a scan's or a sculpt's deep creases are left to the flow); the legacy method any edge over 50 degrees |
 | **Use Vertex Paint** | Paint where you want density: red areas get up to four times the quads, blue areas down to a quarter, white areas are unchanged |
 | **Symmetry** | Remesh one half and mirror it, welded on the seam, for exactly symmetric topology (on by default). It mirrors on the axis chosen in **Sculpt > Symmetry & Gizmo** (X if none), across the model's own middle plane: the world's centre plane when the model is symmetric about it, otherwise the plane through the model's middle, so a model moved away from the centre works too. A model that isn't mirror-symmetric is remeshed whole instead, and the status line says "Symmetry off: the model isn't mirror-symmetric"; one that is nearly symmetric (a bump on one side) gets mirrored topology that follows each side's own surface |
-| **Keep Original** | Keep the Part as it was, hidden, below the new one, ready for Project All. Off: the Part is replaced, as in ZBrush (undo brings it back) |
+| **Keep Original** | Keep the Part as it was, hidden, below the new one, ready for Project Detail. Off: the Part is replaced (undo brings it back) |
 | **Keep Masked** | Masked areas keep their triangles exactly, as a fixed piece: only the unmasked part is remeshed (the target counts its quads), and it's joined to the masked part along the mask's edge with a strip of triangles, so the model stays closed. If the mask's edge can't be joined up, the status line says so and nothing changes (off by default; `qremesh keep_masked=true`) |
+| **Fuse Overlapping Pieces** | Pieces that cross or sit inside one another (a kitbash of boxes, cylinders and spheres pushed into each other) first become one closed surface, then get the quads: one click, clean quads, no faces left inside. Pieces that touch nothing stay separate, as they are. The fused pieces are joined exactly, as an **Add** [Boolean](parts.md#booleans) joins Parts, so the seams where they meet stay crisp edges (**Keep Hard Edges** puts a loop along them); a piece that isn't closed is joined through voxels instead. Mask, paint and, with **Follow Face Groups**, groups come through; the status line says how many pieces were fused (off by default; `qremesh fuse_overlapping=true`) |
+| **Fill Holes First** | Caps the Part's open holes before remeshing (cracks between pieces sewn, doubled points merged, patches that follow the surface around each hole, loose single triangles removed), so the quads come out watertight instead of irregular around the gaps. The status line says what it closed and what it could not. Ignored with **Keep Masked**. Without it, an open Part gets a note in the status line pointing here (off by default; `qremesh fill_holes=true`). Voxel Remesh (and Quick Remesh) seal an open Part only where its gaps are under about a voxel; wider gaps stay open, so run **Fill Holes** (Tool > Geometry) first |
 | **Keep Texture** | Shown when the Part has a painted texture (on by default): Auto UV the result and project the texture onto it. Off: the texture is dropped |
 | **Quad Remesh Guides** | Picks the guides brush: draw curves on the model for the edge loops to follow. See [Quad Remesh Guides](#quad-remesh-guides) |
 | **Delete Last** / **Clear** | Delete the last guide curve drawn (with its mirror copies), or all of them |
-| **Curves Strength** | How far around each guide the edge flow follows it: 0 = only the loop on the curve, 100 = about six quads to each side (default 50) |
+| **Guide Strength** | How far around each guide the edge flow follows it: 0 = only the loop on the curve, 100 = about six quads to each side (default 50) |
 | **Quality Report** | Shown after a Quad Remesh of the active Part: the poles (vertices with other than four edges, by how many edges), how far quad corners are from square (mean and worst 1%), and how far the new surface is from the sculpt (mean and maximum, in % of its size) |
 
 What happens to your data:
 
-- The result is all quads (stored as pairs of triangles, so **Wire** draws quads and OBJ, FBX, PLY, USD and GoZ-compatible
+- The result is all quads (stored as pairs of triangles, so **Wire** draws quads and OBJ, FBX, PLY, USD and Bridge
   export them as quads), closed wherever the sculpt is closed. Open edges of the sculpt stay open, along the
   same outline.
 - Sculpt layers are baked into the surface: the result has no layers.
 - Mask and vertex paint are interpolated from the closest point of the sculpt (vertex paint is blurred to the new
   resolution until you project it back onto a divided copy).
-- Face Groups are kept with **Keep Groups**; otherwise the result is one face group. The old UVs are dropped. A
+- Face Groups are kept with **Follow Face Groups**; otherwise the result is one face group. The old UVs are dropped. A
   painted texture is kept with **Keep Texture** (on by default): the result gets Auto UVs and the texture, every
   layer of it, is projected onto them from the old surface, in the same undo step. See
   [Texture painting](texture-painting.md#uvs-and-geometry).
 - Hidden parts are remeshed too.
-- Separate pieces stay separate and none is dropped: small ones (eyes, teeth, rivets, anything that would get
+- Separate pieces stay separate and none is dropped (unless **Fuse Overlapping Pieces** joins the ones that overlap): small ones (eyes, teeth, rivets, anything that would get
   fewer than about 100 quads) are remeshed on their own with at least 32 quads, more for small round pieces
-  with Adaptive Size. A piece the grid can't cover at all is kept as it was (as triangles).
-- Thin parts (a blade, a fin, a slab thinner than a quad) keep both their sides, and with **Detect Edges** their
+  with Size Variation. A piece the grid can't cover at all is kept as it was (as triangles).
+- Thin parts (a blade, a fin, a slab thinner than a quad) keep both their sides, and with **Keep Hard Edges** their
   hard edges keep a loop each and their corners stay put. Their corners can still be cut a little when the
   part is much thinner than a quad: raise the target, or use vertex paint density there.
 
 ### Guiding the edge flow
 
 - **Quad Remesh Guides** put an edge loop exactly where you draw: around the eyes, the mouth, a joint. See below.
-- **Face Groups** are as strong a guide. Paint a group around an eye, the mouth or a muscle, turn on **Keep
-  Groups**, and loops will circle it. See [Face Groups](face-groups.md).
+- **Face Groups** are as strong a guide. Paint a group around an eye, the mouth or a muscle, turn on **Follow
+  Face Groups**, and loops will circle it. See [Face Groups](face-groups.md).
 - **Vertex Paint** sets the density with **Use Vertex Paint**: paint the face red and the back of the head blue to
   spend the quads where they matter.
-- **Adaptive Size** around 0.5 gives detailed areas more quads without your help; use 0 for an even mesh, for
+- **Size Variation** around 0.5 gives detailed areas more quads without your help; use 0 for an even mesh, for
   example before more sculpting.
 
 ### How it works
@@ -85,7 +92,7 @@ al. 2013), in its own implementation:
 
 1. **A working surface.** The sculpt is brought to about three triangle edges per quad edge with even
    triangles (dense sculpts are first decimated in parallel blocks), keeping open edges, face group borders
-   (**Keep Groups**) and real hard edges (**Detect Edges**; creases shorter than two quads or softer than about 55
+   (**Follow Face Groups**) and real hard edges (**Keep Hard Edges**; creases shorter than two quads or softer than about 55
    degrees at the quad scale are sculpt detail, not hard edges) on their exact place.
 2. **Curvature and directions.** The principal curvature directions, smoothed over about one quad, and a
    smooth cross field (the directions the edges take) solved over the whole surface at once: it follows the
@@ -124,8 +131,8 @@ distance in % of the model's size; legacy first):
 | Sculpted sphere (1.3M) | 2,000 | 84 to 8 | 4.3° to 3.9° | 0.037% to 0.035% |
 | | 10,000 | 401 to 8 | 4.3° to 5.2° | 0.008% to 0.007% |
 
-On smooth sculpts with Adaptive Size the corners are a few degrees further from square than the legacy method's:
-the grid bends to vary the quad size instead of adding poles. Set Adaptive Size to 0 for the squarest grid.
+On smooth sculpts with Size Variation the corners are a few degrees further from square than the legacy method's:
+the grid bends to vary the quad size instead of adding poles. Set Size Variation to 0 for the squarest grid.
 
 A 1.3-million-triangle sculpt takes about 4 seconds to 5,000 quads on a 10-core M1 Pro; denser sculpts are first
 decimated in parallel blocks to a working resolution: 5.2 million triangles take 7 to 9 seconds (1.3 GB at most)
@@ -135,17 +142,17 @@ The legacy method (**Method > Legacy**, `method=legacy`) is the Instant Meshes s
 SculptForge 0.9 (Jakob, Tarini, Panozzo and Sorkine-Hornung, 2015): faster on small models but with many more
 poles, and its result is extracted at twice the spacing and split, which shows as paired loops.
 
-> **ZBrush:** Quad Remesh Guides work like ZBrush's ZRemesher Guides brush, and Curves Strength like its slider of that name.
-> Keep Groups, Use Vertex Paint, Adaptive Size, Half / Same / Double and symmetry work as you know them. There is no
-> Freeze Border / Freeze Groups yet, and the mask doesn't steer Quad Remesh: use vertex paint for density.
+Long, thin, pointed horns (pulled out with Move) are done with the legacy method automatically: Quad Remesh 2 would
+have to refine their whole length and take minutes. Needle-thin ones come out best after a **Voxel Remesh** first.
 
 ## Quad Remesh Guides
 
 Draw curves on the sculpt and Quad Remesh puts an edge loop along each one, and turns the flow around it to follow,
-like ZBrush's ZRemesher Guides brush. With Quad Remesh 2 an open curve is an exact edge loop: the grid line lies on it.
-Closed loops (round an eye) and loops across the symmetry plane are, for now, done by the legacy method for that
-piece (the status line says so). Use them where the topology has to work for animation: rings around the
-eyes and the mouth, loops around the shoulders, elbows and knees, a line down the middle of a muscle.
+like quad remesh Guides brush. With Quad Remesh 2 an open curve is an exact edge loop: the grid line lies on it.
+
+Closed loops (round an eye) and loops across the symmetry plane are, for now, done by the legacy method for that piece
+(the status line says so). Use them where the topology has to work for animation: rings around the eyes and the mouth,
+loops around the shoulders, elbows and knees, a line down the middle of a muscle.
 
 ![Left: Quad Remesh on its own. Middle: loops drawn round the eyes and the mouth with Quad Remesh Guides. Right: Quad Remesh again, with an edge loop on every curve and rings around them](images/qremesh-guides.jpg)
 
@@ -176,35 +183,36 @@ Good to know:
   guide left far from the surface, for example after moving the Part with the Gizmo, is ignored and the
   status line says so: draw it again.
 - A loop gets an even number of quads around it, so it closes cleanly. Two guides closer together than about a
-  quad compete for the same loop; draw them further apart or raise **Target Polygons**. A very small loop, about
+  quad compete for the same loop; draw them further apart or raise **Target Quads**. A very small loop, about
   25 quads round or fewer, may not close, and the edges just outside it bend to fit the extra quads the next
-  ring needs: raise **Target Polygons**.
-- **Curves Strength** doesn't change the loop on the curve, only how far around it the other edges turn to
+  ring needs: raise **Target Quads**.
+- **Guide Strength** doesn't change the loop on the curve, only how far around it the other edges turn to
   follow. Lower it when guides are close to each other or to the symmetry plane.
 
 ### How the guides work
 
 Each curve constrains Quad Remesh's cross field (the directions the edges take) to run along it, falling off over a
-few quads (**Curves Strength**), and adds a lattice line on the curve, so one edge loop lies on it. Along a closed
-curve the lattice corners are placed at even steps, an even number of them (a ring of quads round a disk always
-has an even number of sides), so the loop meets itself without a kink. With symmetry Quad Remesh remeshes one half,
-so a loop across the middle is cut there: its corners start on the seam, where it meets its mirror image.
-Quad Remesh then checks the loops and the quads near the guides; if a loop came out broken or a fan of seven or
-more edges sits by a guide, it tries again with a different start for the field and keeps the best. Measured on
-a sphere with a circular guide around an "eye", the edges near the curve are within about 2 to 8 degrees of its
-direction (about 22 degrees without the guide), and the loop closes.
+few quads (**Guide Strength**), and adds a lattice line on the curve, so one edge loop lies on it. Along a closed
+curve the lattice corners are placed at even steps, an even number of them (a ring of quads round a disk always has an
+even number of sides), so the loop meets itself without a kink. With symmetry Quad Remesh remeshes one half, so a loop
+across the middle is cut there: its corners start on the seam, where it meets its mirror image.
 
-## Project All
+Quad Remesh then checks the loops and the quads near the guides; if a loop came out broken or a fan of seven or more
+edges sits by a guide, it tries again with a different start for the field and keeps the best. Measured on a sphere
+with a circular guide around an "eye", the edges near the curve are within about 2 to 8 degrees of its direction
+(about 22 degrees without the guide), and the loop closes.
 
-**Tool > Parts > Project > Project All** projects every other *visible* Part onto the active one. Each vertex
+## Project Detail
+
+**Tool > Parts > Project > Project Detail** projects every other *visible* Part onto the active one. Each vertex
 looks along its normal, both ways, and moves to the nearest surface it finds within **Dist**; if there is none
 straight along the normal, it takes the closest point within **Dist**.
 
 | Control | What it does |
 |---|---|
-| **Project All** | Projects the visible Parts onto the active one (one undo step) |
+| **Project Detail** | Projects the visible Parts onto the active one (one undo step) |
 | **Dist** | How far to search, as a fraction of the Part's size (bounding-box diagonal). Default 0.02. Raise it if parts don't pick up the detail; lower it where two surfaces are close together (lips, eyelids, fingers) |
-| **PA Blur** | Smooths the projected result this many times, to soften noise from the source |
+| **Blur** | Smooths the projected result this many times, to soften noise from the source |
 | **Mean** | Where there is surface on both sides of a vertex, settle halfway between them instead of on the nearest |
 | **Geometry** | Project the shape (into the active sculpt layer, if you have layers) |
 | **Vertex Paint** | Project the vertex paint (into the active paint layer) when a source has any |
@@ -212,10 +220,10 @@ straight along the normal, it takes the closest point within **Dist**.
 - **The mask protects:** fully masked vertices don't move; partly masked ones move part of the way. Mask the
   areas you have already fixed and project again with a different **Dist**.
 - Hidden faces of the source are ignored, and hidden parts of the target don't move.
-- Project All is fast enough to use on dense meshes: about 0.6 seconds to project 1.25 million vertices from a
+- Project Detail is fast enough to use on dense meshes: about 0.6 seconds to project 1.25 million vertices from a
   1.3-million-triangle sculpt.
 
-> **Tip:** Project after each division, not only at the end: divide once, Project All, divide again, Project All.
+> **Tip:** Project after each division, not only at the end: divide once, Project Detail, divide again, Project Detail.
 > Each pass starts closer to the sculpt, so a small **Dist** is enough and thin parts don't jump to the wrong
 > surface.
 
@@ -223,13 +231,13 @@ straight along the normal, it takes the closest point within **Dist**.
 
 | Command | Options |
 |---|---|
-| `qremesh` | `method` (`v2`, the default, or `legacy`), `quality` (report poles, corner angles and the distance to the sculpt, default true), `target` (16 to 2,000,000, default 5000), `adaptive` (0-1, default 0.5), `keep_groups`, `detect_edges` (default true), `use_polypaint`, `symmetry` (`x`, `y` or `z`; off by default in scripts; the mirror plane is found from the model), `symmetry_center` (use this plane instead, e.g. `0` for the world's centre), `keep_original`, `smooth` (relaxation passes, default 6), `seed` (legacy method only; Quad Remesh 2 has no random start), `keep_texture` (default true), `guides` (follow the Part's Quad Remesh Guides, default true), `curves_strength` (0-100, default 50) |
+| `qremesh` | `method` (`v2`, the default, or `legacy`), `quality` (report poles, corner angles and the distance to the sculpt, default true), `target` (16 to 2,000,000, default 5000), `adaptive` (0-1, default 0.5), `keep_groups`, `detect_edges` (default true), `use_vertexpaint`, `symmetry` (`x`, `y` or `z`; off by default in scripts; the mirror plane is found from the model), `symmetry_center` (use this plane instead, e.g. `0` for the world's centre), `keep_original`, `smooth` (relaxation passes, default 6), `seed` (legacy method only; Quad Remesh 2 has no random start), `keep_texture` (default true), `guides` (follow the Part's Quad Remesh Guides, default true), `curves_strength` (0-100, default 50) |
 | `qremesh_guide` | `points` (the curve, `"x,y,z x,y,z ..."`), `view` (project the points onto the surface along this direction, as a stroke from the camera; default: each point to the closest surface point), `symmetry` (`x`, `xz`...; mirror the curve) |
 | `qremesh_guide_delete_last`, `qremesh_guides_clear`, `qremesh_guides_info` | Delete the last curve, delete all, list them |
-| `project_all` | `distance` (0.001-1, default 0.02), `mean`, `blur` (0-20), `geometry` (default true), `polypaint` (default true), `source` (one Part's name instead of all visible ones) |
+| `project_all` | `distance` (0.001-1, default 0.02), `mean`, `blur` (0-20), `geometry` (default true), `vertexpaint` (default true), `source` (one Part's name instead of all visible ones) |
 
 ```sh
-sculptforge-cli -c 'open path=scan.glb; qremesh target=8000 adaptive=0.3 keep_original=true; subdivide levels=2; subtool_visibility index=1 visible=true; project_all distance=0.02; export_fbx path=retopo.fbx'
+sculptforge-cli -c 'open path=scan.glb; qremesh target=8000 adaptive=0.3 keep_original=true; subdivide levels=2; part_visibility index=1 visible=true; project_all distance=0.02; export_fbx path=retopo.fbx'
 ```
 
 ```sh
@@ -243,6 +251,6 @@ the background.
 
 - [Subdivide, remesh, decimate and LODs](geometry.md): voxel remesh first to fuse pieces, subdivide after Quad Remesh
 - [Parts](parts.md): show, hide and duplicate the original
-- [Face Groups and visibility](face-groups.md): guides for Keep Groups
+- [Face Groups and visibility](face-groups.md): guides for Follow Face Groups
 - [Projects](projects.md): Quad Remesh Guides are saved with each Part
 - [Texture painting](texture-painting.md): Auto UV on the new topology

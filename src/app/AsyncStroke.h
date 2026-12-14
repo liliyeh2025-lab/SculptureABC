@@ -32,11 +32,15 @@ struct App::StrokeSolver {
     DabView view;
     std::vector<glm::vec2> probe; // --measure-stroke: where the batch's dabs went
     std::vector<float> radiusProbe;
+    std::vector<uint8_t> hitProbe;
     double dabSeconds = 0.0;      // the batch's mean cost per dab
     double prepSeconds = 0.0;     // what packing its upload cost
-    uint32_t uploadId = 0;        // the active SubTool's renderer slot
+    double endWorkSeconds = 0.0;  // a finalize batch's end work: the flush and the upload's packing (not its dabs)
+    uint32_t uploadId = 0;        // the active Part's renderer slot
     bool prepare = true;          // pack the upload on the thread
     bool finalize = false;        // before the batch: Sculptor::flushDraft (a draft stroke's end)
+    bool catchUp = false;         // after the batch (no dabs were waiting): Sculptor::catchUpNormals, this many leaves
+    size_t catchUpLeaves = 16384; // (about 150,000 vertices: a few ms)
     // Kelvinlet strokes (PanelKelvinlet.cpp): after the batch's dabs, these moves (taken on the main thread, by
     // value) and, when kelvinFar, one group of the deferred far field.
     std::vector<KelvinletStep> kelvinSteps;

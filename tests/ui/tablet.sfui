@@ -1,7 +1,7 @@
 # Graphics tablet with a simulated pen (real SDL3 pen events plus the mouse events SDL synthesizes from them):
 # pressure, the global pressure curve, Pressure > Size, the eraser end, side buttons, leaving proximity
 # mid-stroke, and Preferences > Tablet.
-run ui_look look=classic layout=zbrush        # written for the Classic look and the ZBrush-style palette bar and shelves
+run ui_look look=classic layout=classic        # written for the Classic look and the classic palette bar and shelves
 wait 0.2
 run new_sphere subdivisions=5
 snapshot
@@ -73,6 +73,9 @@ pen_hover 0.9 0.5
 pen_button 1 up
 expect_value camera_yaw != $yaw
 expect_value moved == 0
+# (It turned about the point under the pen, Orbit around the pointer: frame again for the steps below.)
+key f
+zoom 0.56 # (Frame fits tight now: back out to the old border so the background is there to drag)
 
 # Out of range mid-stroke: the stroke still ends cleanly, as one undo step.
 pen_stroke 0.3 0.45 0.7 0.55 0.6 0.6 leave

@@ -27,7 +27,9 @@ if (-not $NoBuild) {
 
 $results = Join-Path $build 'test-results.txt'
 Push-Location $build
-& node --stack-size=8000 sculptforge_tests.js @Filters *>&1 | Tee-Object -FilePath $results
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) { $node = Get-ChildItem (Join-Path $emsdk 'node') -Recurse -Filter node.exe | Select-Object -First 1 -ExpandProperty FullName }
+& $node --stack-size=8000 sculptforge_tests.js @Filters *>&1 | Tee-Object -FilePath $results
 $code = $LASTEXITCODE
 Pop-Location
 Write-Host "Exit code $code; output in $results"

@@ -12,6 +12,9 @@
 //   image: images/wn-0107-look.jpg        (600x340)
 //   action: look:new                      (what Try it does; see App::runWhatsNewAction)
 //   link: interface.md#looks-and-layouts  (optional: where the website's card links; guide: actions link there anyway)
+//   clip: images/wn-0111-lucy.mp4         (optional: the website plays it in the card, the image as its poster)
+//   frames: images/wn-0111-lucy-frames.jpg 8x10 8  (optional: the app plays the same clip from one picture of
+//                                          8 x 10 frames, left to right then down, at 8 a second; fitted, not cropped)
 //   ```
 //
 // and the prose notes below it are the details. The popup (app/WhatsNewPopup.cpp), the guide chapter
@@ -31,10 +34,17 @@ namespace sf::whatsnew {
 inline constexpr int kDetailed = 3;      // versions shown in full
 inline constexpr int kSeriesGroups = 2;  // folded series with a group of their own; older ones share the last group
 inline constexpr int kMaxHighlights = 6; // one-line highlights per group
+inline constexpr int kSinceCards = 8;    // cards in the "New since" window; the rest become "and N more improvements"
 
 struct Card {
     std::string title, line, image, action, link;
+    std::string clip;   // the website's video
+    std::string frames; // the app's frame sheet (empty: the still image)
+    int frameCols = 0, frameRows = 0, frameFps = 0;
 };
+
+// "images/x.jpg 8x6 5" into C's frames, frameCols, frameRows, frameFps; false on anything else.
+bool parseFrames(std::string_view value, Card& c);
 
 struct Version {
     std::string version; // "0.10.7"
@@ -69,6 +79,17 @@ int compareVersions(std::string_view a, std::string_view b);
 bool parseFeatures(std::string_view text, Version& v, std::string& error);
 // The chapter's versions, those newer than CURRENT left out ("" keeps all), grouped as described above.
 Page build(const guide::Document& doc, std::string_view current, int detailed = kDetailed);
+// What the window shows after an update: the cards of every version newer than SINCE up to the newest in PAGE, newest
+// version first and each version's cards in the order its features block lists them (its lead card first), at most
+// MAXCARDS; MORE counts what was left out (the cards beyond the cap and the highlights of versions without cards).
+struct Since {
+    std::vector<Card> cards;
+    std::vector<std::string> cardVersions; // the version each card is from
+    std::vector<std::string> versions;     // the versions covered, newest first
+    int more = 0;
+};
+// SINCE empty, not older than the newest version, or unknown: just the newest version (as Help > What's New shows it).
+Since cardsSince(const Page& page, std::string_view since, int maxCards = kSinceCards);
 // "Title: one line" -> {"Title", "one line"}; no colon: {"", text}.
 std::pair<std::string, std::string> splitHighlight(std::string_view highlight);
 

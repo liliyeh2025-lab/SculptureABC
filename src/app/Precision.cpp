@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Precision work, the app side of core/Precision.h: Steady Stroke with every stroke type (and its catch-up on
-// release), World Size (Draw Size kept in model units, shown in mm), the precision drag (Shift+Alt mid-stroke),
+// release), World Size (Size kept in model units, shown in the Units preference), the precision drag (Shift+Alt mid-stroke),
 // the size readout by the brush, and each brush's own pressure curve (Brush Lab, Preferences > Tablet).
 #include "app/App.h"
 
 #include "app/Theme.h"
 #include "app/Ui.h"
+#include "core/Units.h"
 
 #include <imgui_internal.h>
 
@@ -21,7 +22,7 @@
 namespace sf {
 
 // Shift+Alt, the keyboard's own (not a style's mapping): free mid-stroke in every input style. At the press it
-// stays what it was (ZBrush: select and frame a Part; Blender: Alt+left navigates), so it is held once drawing.
+// stays what it was (select and frame a Part; Blender: Alt+left navigates), so it is held once drawing.
 bool App::precisionHeld() const {
     const SDL_Keymod keys = SDL_GetModState();
     return (keys & SDL_KMOD_SHIFT) && (keys & SDL_KMOD_ALT) && !(keys & (SDL_KMOD_CTRL | SDL_KMOD_GUI));
@@ -37,7 +38,7 @@ void App::steadyCatchUp() {
 }
 
 // ---------------------------------------------------------------------------
-// World Size and the Draw Size readout
+// World Size and the Size readout
 // ---------------------------------------------------------------------------
 
 void App::syncWorldSize() {
@@ -45,12 +46,12 @@ void App::syncWorldSize() {
     RayHit hit;
     const CanvasRect c = canvasRect();
     const bool inCanvas = mouseX_ >= c.x && mouseY_ >= c.y && mouseX_ < c.x + c.w && mouseY_ < c.y + c.h;
-    if (inCanvas && pick(mouseX_, mouseY_, hit)) {
+    if (inCanvas && !doc_.bvhDirty && pick(mouseX_, mouseY_, hit)) { // (a stale tree is rebuilt at the next press: a tube point drag)
         cursorSurface_ = hit.position;
         haveCursorSurface_ = true;
     }
     // Off the model: at the surface point last under the cursor (so zooming there keeps the size), else the pivot.
-    cursorWorldPerPx_ = camera_.worldPerPixel(haveCursorSurface_ ? cursorSurface_ : camera_.target, canvasHeight());
+    cursorWorldPerPx_ = partCamera().worldPerPixel(haveCursorSurface_ ? cursorSurface_ : partCamera().target, canvasHeight());
     const float wpp = cursorWorldPerPx_;
     if (!(wpp > 0.0f)) return;
     if (!worldSize_ || radiusPx_ != worldSyncedPx_ || worldRadius_ <= 0.0f) {
@@ -65,35 +66,77 @@ namespace {
 
 std::filesystem::path utf8Path(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
 
-std::string mmText(float mm) {
+// "0.42 mm", "12.5 mm", "289 mm" (or cm, m, in).
+std::string sizeText(float metres, const LengthUnit& unit) {
+    const double v = double(metres) * unit.perMetre;
     char buf[32];
-    std::snprintf(buf, sizeof buf, mm < 1.0f ? "%.2f mm" : mm < 100.0f ? "%.1f mm" : "%.0f mm", double(mm));
+    std::snprintf(buf, sizeof buf, v < 1.0 ? "%.2f %s" : v < 100.0 ? "%.1f %s" : "%.0f %s", v, unit.id);
     return buf;
 }
 
-float shownMm(float radiusPx, float worldRadius, bool worldSize, float wpp) {
-    return (worldSize && worldRadius > 0.0f ? worldRadius : radiusPx * wpp) * kMmPerUnit;
+float shownRadius(float radiusPx, float worldRadius, bool worldSize, float wpp) {
+    return worldSize && worldRadius > 0.0f ? worldRadius : radiusPx * wpp;
 }
 
 } // namespace
 
-std::string App::drawSizeLabel() const {
-    std::string s = radiusPx_ < 10.0f ? "Draw Size %.1f px" : "Draw Size %.0f px";
-    if (cursorWorldPerPx_ > 0.0f) s += "  " + mmText(shownMm(radiusPx_, worldRadius_, worldSize_, cursorWorldPerPx_));
+const LengthUnit& App::lengthUnit() const {
+    const LengthUnit* u = findLengthUnit(uiPrefs_.lengthUnit);
+    return u ? *u : millimetres();
+}
+
+std::string App::drawSizeLabel(bool world) const {
+    std::string s = radiusPx_ < 10.0f ? "Size %.1f px" : "Size %.0f px";
+    if (world && cursorWorldPerPx_ > 0.0f) s += "  " + sizeText(shownRadius(radiusPx_, worldRadius_, worldSize_, cursorWorldPerPx_), lengthUnit());
     return s;
 }
 
 std::string App::drawSizeStatus() const {
     char buf[96];
-    std::snprintf(buf, sizeof buf, radiusPx_ < 10.0f ? "Draw Size %.1f px" : "Draw Size %.0f px", double(radiusPx_));
+    std::snprintf(buf, sizeof buf, radiusPx_ < 10.0f ? "Size %.1f px" : "Size %.0f px", double(radiusPx_));
     std::string s = buf;
-    if (cursorWorldPerPx_ > 0.0f) s += " (" + mmText(shownMm(radiusPx_, worldRadius_, worldSize_, cursorWorldPerPx_)) + ")";
+    if (cursorWorldPerPx_ > 0.0f) s += " (" + sizeText(shownRadius(radiusPx_, worldRadius_, worldSize_, cursorWorldPerPx_), lengthUnit()) + ")";
     return s;
 }
 
-void App::drawSizeSlider(const char* id, const char* helpPath, const char* help) {
-    ui::SliderInside(id, &radiusPx_, kMinDrawSizePx, kMaxDrawSizePx, drawSizeLabel().c_str(), ImGuiSliderFlags_Logarithmic);
-    ui::HelpText("Draw Size", "S", help, helpPath);
+void App::drawSizeSlider(const char* id, const char* helpPath, const char* help, bool world) {
+    ui::SliderInside(id, &radiusPx_, kMinDrawSizePx, kMaxDrawSizePx, drawSizeLabel(world).c_str(),
+                    ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp); // (a typed number stays in 0.5-800)
+    if (ImGui::IsItemActivated()) { // where the ring shows: the surface point last under the cursor, if still in view
+        const CanvasRect c = canvasRect();
+        ImVec2 at;
+        if (!(haveCursorSurface_ && partProject(cursorSurface_, at) && c.contains(at.x, at.y)))
+            at = ImVec2(c.x + c.w * 0.5f, c.y + c.h * 0.5f);
+        sizeSliderRingAt_ = at;
+    }
+    if (ImGui::IsItemActive()) {
+        sizeSliderHeld_ = true;
+        sizeSliderRingUntil_ = ImGui::GetTime() + 0.5;
+    }
+    ui::HelpTextKey(*this, "Size", "ui.size_popup", help, helpPath);
+}
+
+void App::drawFalloffPreviewRing(ImDrawList* dl, ImVec2 c, float radius, float alpha) {
+    const float rr = radius * focalRingFraction(focalShift_);
+    const float line = std::max(1.5f, 1.5f * uiScale_); // (a 10 px ring's inner ring is 5 px: no thinner than this, and a halo so it reads on any model)
+    dl->AddCircle(c, rr, IM_COL32(0, 0, 0, int(150 * alpha)), 48, line + 2.0f * uiScale_);
+    dl->AddCircle(c, rr, IM_COL32(255, 255, 255, int(235 * alpha)), 48, line);
+}
+
+void App::drawSizeSliderRing() {
+    const bool held = sizeSliderHeld_;
+    sizeSliderHeld_ = false; // (set again by the slider while it drags, each frame)
+    const double now = ImGui::GetTime();
+    sizeSliderRingAlpha_ = held ? 1.0f : float(std::clamp((sizeSliderRingUntil_ - now) / 0.5, 0.0, 1.0));
+    if (sizeSliderRingAlpha_ <= 0.0f) return;
+    if (!held) redrawIn(0.0); // the fade draws itself
+    const CanvasRect c = canvasRect();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList(); // under the windows: a quick menu over the canvas stays readable
+    dl->PushClipRect(ImVec2(c.x, c.y), ImVec2(c.x + c.w, c.y + c.h), true);
+    const float a = sizeSliderRingAlpha_;
+    dl->AddCircle(sizeSliderRingAt_, radiusPx_, IM_COL32(255, 190, 120, int(220 * a)), 64, 1.5f * uiScale_);
+    drawFalloffPreviewRing(dl, sizeSliderRingAt_, radiusPx_, a);
+    dl->PopClipRect();
 }
 
 void App::drawPrecisionCursor(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
@@ -126,7 +169,7 @@ void App::drawPrecisionCursor(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
         sizeReadoutUntil_ = ImGui::GetTime() + 1.5;
     }
     if (drag_ == Drag::SizeScrub || worldSize_ || ImGui::GetTime() < sizeReadoutUntil_) {
-        const std::string text = drawSizeStatus().substr(10); // without "Draw Size "
+        const std::string text = drawSizeStatus().substr(10); // without "Size "
         const ImVec2 at(c.x + std::max(r, 6.0f * s) + 6.0f * s, c.y - ImGui::GetFontSize() * 0.5f);
         dl->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 160), text.c_str());
         dl->AddText(at, IM_COL32(240, 240, 240, 230), text.c_str());
@@ -204,19 +247,10 @@ void App::loadBrushCurves() {
     for (const auto& [key, value] : j.members()) brushCurves_[key] = PressurePoints::fromJson(value);
 }
 
-void App::drawPressureCurveEditor(const char* id, float width) {
+void App::drawCurveGraph(PressurePoints& curve, float width, float h, int& dragPoint, bool& changed, bool& done) {
     const float s = uiScale_;
-    PressurePoints& curve = brushCurve();
-    const float h = std::round(width * 0.62f);
-    ImGui::PushID(id);
-    ImGui::TextDisabled("%s", (std::string("Pressure curve: ") + (activeRecipe() ? activeRecipe()->name : brushName(brush_))).c_str());
     const ImVec2 g0 = ImGui::GetCursorScreenPos(), g1(g0.x + width, g0.y + h);
     ImGui::InvisibleButton("##curve", ImVec2(width, h));
-    ui::HelpText("Brush pressure curve", nullptr,
-                 "How pen pressure (left to right) becomes this brush's pressure (bottom to top), after the tablet's "
-                 "curve. Each brush keeps its own. Drag a point; double-click the curve to add one (up to 5); "
-                 "right-click a point to remove it.",
-                 "Brush");
     const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     auto toScreen = [&](glm::vec2 p) { return ImVec2(g0.x + p.x * width, g1.y - p.y * h); };
     auto fromScreen = [&](ImVec2 m) {
@@ -230,17 +264,16 @@ void App::drawPressureCurveEditor(const char* id, float width) {
         const float d = std::hypot(q.x - mouse.x, q.y - mouse.y);
         if (d < best) best = d, near = i;
     }
-    bool changed = false, done = false;
-    if (ImGui::IsItemActivated()) curveDragPoint_ = near;
-    if (active && curveDragPoint_ >= 0 && curveDragPoint_ < curve.count) {
+    if (ImGui::IsItemActivated()) dragPoint = near;
+    if (active && dragPoint >= 0 && dragPoint < curve.count) {
         glm::vec2 p = fromScreen(mouse);
-        if (curveDragPoint_ == 0) p.x = 0.0f; // the ends keep their x
-        if (curveDragPoint_ == curve.count - 1) p.x = 1.0f;
-        curve.points[size_t(curveDragPoint_)] = p;
+        if (dragPoint == 0) p.x = 0.0f; // the ends keep their x
+        if (dragPoint == curve.count - 1) p.x = 1.0f;
+        curve.points[size_t(dragPoint)] = p;
         changed = true;
     }
-    if (ImGui::IsItemDeactivated() && curveDragPoint_ >= 0) {
-        curveDragPoint_ = -1;
+    if (ImGui::IsItemDeactivated() && dragPoint >= 0) {
+        dragPoint = -1;
         curve.sort();
         done = true;
     }
@@ -265,9 +298,23 @@ void App::drawPressureCurveEditor(const char* id, float width) {
     }
     dl->AddPolyline(pts, 65, ui::color::accent, 0, 2.0f * s);
     for (int i = 0; i < curve.count; ++i)
-        dl->AddCircleFilled(toScreen(curve.points[size_t(i)]), (i == near || i == curveDragPoint_ ? 5.0f : 4.0f) * s,
+        dl->AddCircleFilled(toScreen(curve.points[size_t(i)]), (i == near || i == dragPoint ? 5.0f : 4.0f) * s,
                             IM_COL32(255, 255, 255, 230));
     dl->AddRect(g0, g1, ui::color::border, 3.0f * s);
+}
+
+void App::drawPressureCurveEditor(const char* id, float width) {
+    PressurePoints& curve = brushCurve();
+    const float h = std::round(width * 0.62f);
+    ImGui::PushID(id);
+    ImGui::TextDisabled("%s", (std::string("Pressure curve: ") + (activeRecipe() ? activeRecipe()->name : brushName(brush_))).c_str());
+    bool changed = false, done = false;
+    drawCurveGraph(curve, width, h, curveDragPoint_, changed, done);
+    ui::HelpText("Brush pressure curve", nullptr,
+                 "How pen pressure (left to right) becomes this brush's pressure (bottom to top), after the tablet's "
+                 "curve. Each brush keeps its own. Drag a point; double-click the curve to add one (up to 5); "
+                 "right-click a point to remove it.",
+                 "Brush");
 
     const auto& presets = PressurePoints::presets();
     const float bw = (width - 3.0f * ImGui::GetStyle().ItemSpacing.x) / 4.0f;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Material channels in the interface (core/TextureChannels.h, core/MapExport.h):
-//   - Tool > Texture Map > Material Channels: which channels the texture has, the solo channel view and Export
+//   - Tool > Texture Image > Material Channels: which channels the texture has, the solo channel view and Export
 //     Maps with a preset;
 //   - Color > Material: what the Paint brush lays on each channel (a checkbox, value swatches and a slider per
 //     channel) and material swatches that set every channel at once; C over the model picks every channel;
@@ -11,11 +11,12 @@
 // Every change goes through a command (texture_channels, channel_view, texture_layer_channel, export_maps), so it
 // is undoable where it edits the texture and scriptable; the brush material is a setting (paint_material).
 #include "app/App.h"
+#include "app/NativeDialog.h"
 #include "app/Ui.h"
 
 #include "core/MapExport.h"
 #include "core/MeshMaps.h"
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/Texture.h"
 #include "core/TextureChannels.h"
 
@@ -36,7 +37,7 @@ namespace sf {
 
 namespace {
 
-constexpr const char* kMapPath = "Tool > Texture Map";
+constexpr const char* kMapPath = "Tool > Texture Image";
 constexpr const char* kColorPath = "Color > Material";
 constexpr const char* kLayersPath = "Tool > Paint Layers";
 
@@ -100,7 +101,7 @@ void App::registerPbrUiActions() {
     a.id = "texture.export_maps";
     a.label = "Export Maps...";
     a.palette = kMapPath;
-    a.run = [this] { SDL_ShowOpenFolderDialog(onExportFolder, nullptr, window_, nullptr, false); };
+    a.run = [this] { sf::dialogs::openFolder(onExportFolder, nullptr, window_, nullptr, false); };
     a.enabled = [this] { return hasTexture(doc_.mesh); };
     a.description = "Write the texture's channels as image files for an engine or DCC, with the export preset chosen "
                     "beside the button (Unreal, Unity URP / HDRP, glTF, Godot, Blender, USD).";
@@ -134,7 +135,7 @@ void App::drawTextureChannelsContents() {
         }
     } runPending{*this, pending};
     const ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::SeparatorText("Material Channels");
+    ImGui::SeparatorText(tr("Material Channels"));
     // Channel toggles, two per row.
     const float half = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
     int column = 0;
@@ -159,7 +160,7 @@ void App::drawTextureChannelsContents() {
     const char* viewLabel = doc_.channelView == Channel::BaseColor ? "Normal view" : channelFormat(doc_.channelView).label;
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##channelview", viewLabel)) {
-        if (ImGui::Selectable("Normal view", doc_.channelView == Channel::BaseColor))
+        if (ImGui::Selectable(tr("Normal view"), doc_.channelView == Channel::BaseColor))
             pending.push_back({"channel_view", {{"channel", std::string("off")}}});
         for (Channel c : kMaterialChannels) {
             if (!channelEnabled(t, c)) continue;
@@ -198,40 +199,79 @@ void App::drawTextureChannelsContents() {
 
 void App::drawBrushMaterialContents() {
     const Mesh& m = doc_.mesh;
-    if (!paintsTexture(m) || !hasMaterialChannels(*m.texture)) return;
+    // Shown as soon as paint goes into a texture, with every material channel as a row: a channel the texture does not
+    // have yet is ticked on right here (a member asked, 11-22: loading the texture in Color and then going to Tool >
+    // Texture Image to tick the channels felt slow). texture_channels replaces the texture (`t` goes stale), so the
+    // channels to add wait in `addChannels` until everything is drawn.
+    if (!paintsTexture(m)) return;
     const PaintTexture& t = *m.texture;
     const ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::SeparatorText("Material");
+    ImGui::SeparatorText(tr("Material"));
     BrushMaterial& mat = doc_.paintMaterial;
+    uint32_t addChannels = 0;
+    auto needs = [&](Channel c) { return channelEnabled(t, c) ? 0u : channelBit(c); };
     // Material swatches: every enabled channel at once.
     const float sw = (ImGui::GetContentRegionAvail().x - 3 * style.ItemSpacing.x) / 4.0f;
     for (int i = 0; i < int(std::size(kMaterialSwatches)); ++i) {
         const MaterialSwatch& s = kMaterialSwatches[i];
         ImGui::PushID(i);
         // The swatch shows colour; a metal's darker rim hints at its metalness, a rough one is flatter.
-        if (ImGui::ColorButton("##matswatch", ImVec4(s.color.x, s.color.y, s.color.z, 1.0f), ImGuiColorEditFlags_NoTooltip,
+        if (ImGui::ColorButton((std::string("##matswatch.") + s.name).c_str(), ImVec4(s.color.x, s.color.y, s.color.z, 1.0f), ImGuiColorEditFlags_NoTooltip,
                                ImVec2(sw, sw * 0.45f))) {
+            if (!swatchMemo_.active) swatchMemo_.before = mat; // (the material before the first swatch of a run)
             doc_.paintColor = srgbToLinear(s.color);
             mat.roughness = s.roughness;
             mat.metallic = s.metallic;
             mat.channels |= channelBit(Channel::BaseColor) | channelBit(Channel::Roughness) | channelBit(Channel::Metallic);
+            addChannels |= needs(Channel::Roughness) | needs(Channel::Metallic); // (a working metal brush in one click)
+            swatchMemo_.applied = mat;
+            swatchMemo_.color = doc_.paintColor;
+            swatchMemo_.active = true;
             status_ = std::string("Brush material: ") + s.name;
         }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s: roughness %.2f, metallic %.0f", s.name, double(s.roughness), double(s.metallic));
+        if (ImGui::IsItemHovered()) {
+            char tip[200];
+            std::snprintf(tip, sizeof tip, tr("%s: roughness %.2f, metallic %.0f"), s.name, double(s.roughness), double(s.metallic));
+            if (s.metallic >= 0.99f && s.roughness <= 0.5f)
+                ImGui::SetTooltip("%s\n%s", tip, tr("Metal reflects its surroundings: it looks dark in a dark environment."));
+            else
+                ImGui::SetTooltip("%s", tip);
+        }
         ImGui::PopID();
         if (i % 4 != 3) ImGui::SameLine();
     }
     ui::HelpText("Material swatches", nullptr,
-                 "Set the brush's colour, roughness and metallic at once, and make it paint those channels.", kColorPath);
+                 "Set the brush's colour, roughness and metallic at once, and make it paint those channels (adding "
+                 "roughness and metallic to the texture if it lacks them).",
+                 kColorPath);
 
-    // One row per channel the texture has: whether the brush paints it, quick values, and the value.
+    // One row per channel: whether the brush paints it, quick values, and the value. A channel the texture does not
+    // have yet is a greyed row; its tick adds the channel (as Tool > Texture Image > Material Channels does, undoable)
+    // and makes the brush paint it. Taking a channel off the texture stays in Texture Image (it discards paint).
     for (int ci = 0; ci < kChannelCount; ++ci) {
         const Channel c = Channel(ci);
-        if (!channelEnabled(t, c)) continue;
         ImGui::PushID(ci);
+        if (!channelEnabled(t, c)) {
+            // (a stale bit, e.g. after undoing the channel's addition, goes: the brush paints what the rows show)
+            if (!(addChannels & channelBit(c))) mat.channels &= ~channelBit(c);
+            bool add = false;
+            ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
+            if (ImGui::Checkbox(channelFormat(c).label, &add)) {
+                addChannels |= channelBit(c);
+                mat.channels |= channelBit(c);
+                swatchMemo_.active = false;
+            }
+            ImGui::PopStyleColor();
+            ui::HelpText(channelFormat(c).label, nullptr,
+                         (channelHelp(c) + " Not on the texture yet: tick to add the channel (as Material Channels in Tool > "
+                                           "Texture Image does; undoable) and paint it. Costs no memory until painted.")
+                             .c_str(),
+                         kColorPath);
+            ImGui::PopID();
+            continue;
+        }
         bool paints = (mat.channels & channelBit(c)) != 0;
-        if (ImGui::Checkbox(channelFormat(c).label, &paints)) mat.channels ^= channelBit(c);
+        if (ImGui::Checkbox(channelFormat(c).label, &paints)) mat.channels ^= channelBit(c), swatchMemo_.active = false;
         ui::HelpText(channelFormat(c).label, nullptr,
                      (channelHelp(c) + " Ticked: the Paint brush paints this channel. C over the model picks every "
                                        "channel at once.")
@@ -247,13 +287,14 @@ void App::drawBrushMaterialContents() {
                 if (ImGui::ColorButton("##val", ImVec4(g, g, g, 1.0f), ImGuiColorEditFlags_NoTooltip, ImVec2(box, box))) {
                     *v = g;
                     mat.channels |= channelBit(c);
+                    swatchMemo_.active = false; // (a value the artist chose stays)
                 }
                 ImGui::PopID();
                 if (k < 4) ImGui::SameLine(0, style.ItemInnerSpacing.x);
             }
             ImGui::SetNextItemWidth(-1);
             const std::string fmt = std::string(channelFormat(c).label) + " %.2f";
-            if (ui::SliderInside("##value", v, 0.0f, 1.0f, fmt.c_str())) mat.channels |= channelBit(c);
+            if (ui::SliderInside("##value", v, 0.0f, 1.0f, fmt.c_str())) mat.channels |= channelBit(c), swatchMemo_.active = false;
         } else if (c == Channel::BaseColor) {
             ImGui::SameLine();
             const glm::vec3 s = linearToSrgb(doc_.paintColor);
@@ -279,7 +320,20 @@ void App::drawBrushMaterialContents() {
         }
         ImGui::PopID();
     }
+    if (!hasMaterialChannels(t)) {
+        ImGui::TextDisabled("%s", tr("Tick a channel to paint more than colour"));
+        ui::HelpText("Material Channels", nullptr,
+                     "The greyed channels are not on the texture yet: tick one to add it and paint it. Tool > Texture Image > "
+                     "Material Channels lists them too, and is where a channel is taken off again.",
+                     kColorPath);
+    }
     mat.color = doc_.paintColor;
+    if (addChannels) {
+        std::string ids;
+        for (int c = 1; c < kChannelCount; ++c)
+            if (addChannels & (1u << c)) ids += (ids.empty() ? "" : ",") + std::string(channelFormat(Channel(c)).id);
+        runCommand("texture_channels", {{"enable", ids}}); // (`t` is stale from here on)
+    }
 }
 
 Args App::drawLayerChannelChips(int layer) {
@@ -312,24 +366,23 @@ Args App::drawLayerChannelChips(int layer) {
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered() && !ui::CtrlHeld())
-            ImGui::SetTooltip("%s: %s, %s, %d%%\nClick: on / off. Right-click: blend and opacity.", channelFormat(c).label,
+            ImGui::SetTooltip(tr("%s: %s, %s, %d%%\nClick: on / off. Right-click: blend and opacity."), channelFormat(c).label,
                               on ? "on" : "off", channelBlendLabel(blend), int(std::lround(opacity * 100.0f)));
         ui::HelpText("Layer channel", nullptr,
                      "Whether this layer affects the channel. Right-click for the channel's blend mode (Normal "
                      "Combine lays normal detail onto the normals below) and opacity.",
                      kLayersPath);
         if (ImGui::BeginPopupContextItem("##chipmenu")) {
-            ImGui::TextDisabled("%s on '%s'", channelFormat(c).label, l.name.c_str());
+            ImGui::TextDisabled(tr("%s on '%s'"), channelFormat(c).label, l.name.c_str());
             const int modes = c == Channel::Normal ? kChannelBlendCount : kBlendModeCount;
             for (int b = 0; b < modes; ++b)
                 if (ImGui::MenuItem(channelBlendLabel(uint8_t(b)), nullptr, b == blend) && b != blend)
                     run = {{"index", double(layer)}, {"channel", std::string(channelFormat(c).id)},
                            {"blend", std::string(channelBlendId(uint8_t(b)))}};
             ImGui::Separator();
-            float pct = opacity * 100.0f;
+            float pct = 0.0f;
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-            ImGui::SliderFloat("##chipopacity", &pct, 0.0f, 100.0f, "Opacity %.0f%%");
-            if (ImGui::IsItemDeactivatedAfterEdit())
+            if (ui::SliderOnRelease("##chipopacity", opacity * 100.0f, 0.0f, 100.0f, tr("Opacity %.0f%%"), &pct))
                 run = {{"index", double(layer)}, {"channel", std::string(channelFormat(c).id)}, {"opacity", double(pct / 100.0f)}};
             ImGui::EndPopup();
         }
@@ -394,13 +447,41 @@ double App::pbrTestValue(const std::string& name) const {
     if (name == "mesh_maps") return tex && m.texture->meshMaps ? double(m.texture->meshMaps->kinds) : 0.0;
     if (name == "view_pbr") return renderSettings_.pbr() ? 1.0 : 0.0;
     if (name == "environment") return double(renderSettings_.environment);
+    if (name == "environment_count") return double(environmentCount());
+    if (name == "environment_fixed_to_view") return renderSettings_.environmentFixedToView ? 1.0 : 0.0;
+    if (name == "environment_missing") return environmentFileMissing(renderSettings_.environment) ? 1.0 : 0.0;
+    if (name == "environment_added") return double(userEnvironmentPaths().size());
+    if (name == "env_look_yaw") { // whole degrees, 0-359: where in the environment the centre of the view looks
+        const glm::vec3 d = renderer_.environmentLookDirection();
+        const double deg = std::atan2(double(d.x), double(-d.z)) * 180.0 / 3.14159265358979323846;
+        return double((int(std::lround(deg)) % 360 + 360) % 360);
+    }
     if (name == "environment_pending") return renderer_.environmentPending() ? 1.0 : 0.0;
-    if (name == "pbr_planes") return double(renderer_.pbrPlanes(doc_.activeSubtoolInfo().id));
+    if (name == "texture_uv_width") return double(renderer_.textureUvWidth(doc_.meshKey(doc_.activePart)));
+    if (name == "texture_rejected") return renderer_.textureRejected(doc_.meshKey(doc_.activePart)) ? 1.0 : 0.0;
+    if (name == "empty_buffer_samplers") return double(renderer_.emptyBufferSamplers());
+    if (name == "texbuffer_over_limit") return double(gl::texBufferOverLimit());
+    if (name == "micro_wide") return renderer_.microWide(doc_.meshKey(doc_.activePart)) ? 1.0 : 0.0;
+    if (name == "texture_not_shown") return renderer_.textureNotShown(doc_.meshKey(doc_.activePart)) ? 1.0 : 0.0;
+    if (name == "pbr_planes") return double(renderer_.pbrPlanes(doc_.meshKey(doc_.activePart)));
     if (name == "brush_channels") return double(doc_.paintMaterial.channels);
     if (name == "roughness_painted") {
         if (!tex || !channelEnabled(*m.texture, Channel::Roughness)) return 0.0;
         const TileImage& img = channelImage(*m.texture, Channel::Roughness);
         const float def = channelFormat(Channel::Roughness).defaultValue[0];
+        double n = 0;
+        for (size_t ti = 0; ti < img.tileCount(); ++ti) {
+            if (!img.tile(ti)) continue;
+            const int x0 = int(ti % size_t(img.tilesX())) * kTileImageTile, y0 = int(ti / size_t(img.tilesX())) * kTileImageTile;
+            for (int y = y0; y < std::min(y0 + kTileImageTile, img.height()); ++y)
+                for (int x = x0; x < std::min(x0 + kTileImageTile, img.width()); ++x) n += std::abs(img.value(x, y) - def) > 0.02f;
+        }
+        return n;
+    }
+    if (name == "metallic_painted") {
+        if (!tex || !channelEnabled(*m.texture, Channel::Metallic)) return 0.0;
+        const TileImage& img = channelImage(*m.texture, Channel::Metallic);
+        const float def = channelFormat(Channel::Metallic).defaultValue[0];
         double n = 0;
         for (size_t ti = 0; ti < img.tileCount(); ++ti) {
             if (!img.tile(ti)) continue;

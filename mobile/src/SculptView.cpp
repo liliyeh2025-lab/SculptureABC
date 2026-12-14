@@ -4,19 +4,19 @@
 #include "core/Benchmark.h"
 #include "core/Dyntopo.h"
 #include "core/Multires.h"
-#include "core/Polygroups.h"
+#include "core/FaceGroups.h"
 #include "core/Primitives.h"
 #include "core/Project.h"
 #include "core/Kelvinlet.h"
 #include "core/Masking.h"
 #include "core/PaintLayer.h"
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/StarterMeshes.h"
 #include "core/MeshTransform.h"
 #include "core/ScreenSelect.h"
 #include "core/Sculpt.h"
 #include "core/Stroke.h"
-#include "core/SubTools.h"
+#include "core/Parts.h"
 #include "io/GltfIO.h"
 #include "io/ObjIO.h"
 #include "io/StlIO.h"
@@ -99,11 +99,11 @@ void SculptView::setModel(sf::Mesh mesh, const std::string& name) {
 }
 
 void SculptView::modelReplaced() {
-    for (int i = 0; i < doc_.subtoolCount(); ++i) {
-        sf::Mesh& m = doc_.subtoolMesh(i);
+    for (int i = 0; i < doc_.partCount(); ++i) {
+        sf::Mesh& m = doc_.partMesh(i);
         if (m.normals.size() != m.vertexCount()) m.recomputeAllNormals();
     }
-    // Frame everything that shows (a project or a file may hold several SubTools).
+    // Frame everything that shows (a project or a file may hold several Parts).
     updateBounds();
     groupOverlay_.invalidate();
     resetView();
@@ -149,12 +149,12 @@ bool SculptView::openFile(const std::string& path, std::string& error) {
     const std::string ext = lowerExt(path);
     if (ext == ".sfproj") {
         if (!sf::loadProject(path, doc_, error)) return false; // (on failure the scene stays as it was)
-        doc_.path.clear(); // (names come from the SubTools: the autosave's file name is no name for the work)
+        doc_.path.clear(); // (names come from the Parts: the autosave's file name is no name for the work)
         modelReplaced();
         openedFile_ = true;
         return true;
     }
-    // As upstream's `open` command (core/Commands.cpp): one SubTool per object in the file.
+    // As upstream's `open` command (core/Commands.cpp): one Part per object in the file.
     std::vector<sf::MeshObject> objects;
     sf::Mesh single;
     bool ok;
@@ -191,11 +191,11 @@ bool SculptView::exportFile(const std::string& path, std::string& error) const {
     const std::string ext = lowerExt(path);
     if (ext == ".sfproj") return saveProject(path, error);
     if (ext == ".stl") {
-        // As upstream's export_stl: the visible SubTools as one mesh, in millimetres with Z up (what slicers expect).
-        if (doc_.subtoolCount() == 1) return sf::saveStl(path, doc_.mesh, error);
+        // As upstream's export_stl: the visible Parts as one mesh, in millimetres with Z up (what slicers expect).
+        if (doc_.partCount() == 1) return sf::saveStl(path, doc_.mesh, error);
         return sf::saveStl(path, sf::mergedVisibleMesh(doc_), error);
     }
-    const std::vector<sf::MeshObjectRef> objects = sf::visibleSubtoolObjects(doc_);
+    const std::vector<sf::MeshObjectRef> objects = sf::visiblePartObjects(doc_);
     if (objects.empty()) {
         error = "nothing visible to export";
         return false;
@@ -208,7 +208,7 @@ bool SculptView::exportFile(const std::string& path, std::string& error) const {
 
 std::string SculptView::fileStem() const {
     std::string out;
-    for (char ch : doc_.activeSubtoolInfo().name)
+    for (char ch : doc_.activePartInfo().name)
         if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || (ch & 0x80)) out += ch; // (UTF-8 kept)
         else if (ch == ' ' && !out.empty() && out.back() != '_') out += '_';
     return out.empty() ? "Sculpture" : out;
@@ -217,15 +217,15 @@ std::string SculptView::fileStem() const {
 float SculptView::modelSize() const { return bounds_.valid() ? std::max(glm::length(bounds_.extent()) * 0.5f, 1e-6f) : 1.0f; }
 
 void SculptView::syncScene() {
-    if (doc_.subtools.empty()) return;
-    // Every SubTool (a project or a file may hold several); strokes go to the active one.
+    if (doc_.parts.empty()) return;
+    // Every Part (a project or a file may hold several); strokes go to the active one.
     std::vector<sf::SceneMesh> scene;
-    for (int i = 0; i < doc_.subtoolCount(); ++i) {
+    for (int i = 0; i < doc_.partCount(); ++i) {
         sf::SceneMesh m;
-        m.id = doc_.subtools[size_t(i)].id;
-        m.mesh = &doc_.subtoolMesh(i);
-        m.active = i == doc_.activeSubtool;
-        m.visible = doc_.subtools[size_t(i)].visible || m.active;
+        m.id = doc_.parts[size_t(i)].id;
+        m.mesh = &doc_.partMesh(i);
+        m.active = i == doc_.activePart;
+        m.visible = doc_.parts[size_t(i)].visible || m.active;
         m.wireframe = settings.wireframe && m.active;
         scene.push_back(m);
     }
@@ -244,9 +244,9 @@ void SculptView::draw(int pixelWidth, int pixelHeight) {
     const auto t0 = Clock::now();
     // Face group colours come from GroupOverlay, not the renderer (which can't tell triangles apart on WebGL2).
     sf::RenderSettings drawn = settings;
-    drawn.showPolygroups = false;
+    drawn.showFaceGroups = false;
     renderer_.draw(camera_, pixelWidth, pixelHeight, drawn);
-    if (settings.showPolygroups) groupOverlay_.draw(doc_.mesh, camera_.projection() * camera_.view());
+    if (settings.showFaceGroups) groupOverlay_.draw(doc_.mesh, camera_.projection() * camera_.view());
     lastDrawMs_ = float(msSince(t0));
 }
 
@@ -939,10 +939,10 @@ void SculptView::applyMaskShape() {
 
 glm::vec3 SculptView::gizmoPivot() const {
     // The centre of what moves (the unmasked part, as upstream's Gizmo), worked out again only after a change.
-    if (pivotRevision_ != revision_ || pivotPart_ != doc_.activeSubtool) {
+    if (pivotRevision_ != revision_ || pivotPart_ != doc_.activePart) {
         pivot_ = sf::transformCenter(doc_.mesh, sf::transformWeights(doc_.mesh, true, 0.0f));
         pivotRevision_ = revision_;
-        pivotPart_ = doc_.activeSubtool;
+        pivotPart_ = doc_.activePart;
     }
     return pivot_;
 }
@@ -1061,7 +1061,7 @@ std::vector<glm::vec2> SculptView::shapeNdc(glm::mat4& viewProj) {
 }
 
 bool SculptView::commitHidden(const std::vector<uint8_t>& proposed, const char* label) {
-    // As upstream's commitHidden (core/Polygroups.cpp): only the triangles that change go into the undo record, and
+    // As upstream's commitHidden (core/FaceGroups.cpp): only the triangles that change go into the undo record, and
     // the array is dropped again once nothing is hidden.
     sf::Mesh& m = doc_.mesh;
     if (proposed.size() != m.triangleCount()) return false;
@@ -1088,13 +1088,13 @@ bool SculptView::commitGroups(const std::vector<uint32_t>& proposed, const char*
     sf::UndoRecord r;
     r.label = label;
     for (uint32_t t = 0; t < m.triangleCount(); ++t) {
-        const uint32_t old = m.polygroupAt(t);
-        if (old != proposed[t]) r.polygroups.add(t, old);
+        const uint32_t old = m.facegroupAt(t);
+        if (old != proposed[t]) r.facegroups.add(t, old);
     }
-    if (r.polygroups.empty()) return false;
-    m.ensurePolygroups();
-    for (uint32_t t : r.polygroups.indices) m.polygroups[t] = proposed[t];
-    if (std::all_of(m.polygroups.begin(), m.polygroups.end(), [](uint32_t g) { return g == 0; })) m.clearPolygroups();
+    if (r.facegroups.empty()) return false;
+    m.ensureFaceGroups();
+    for (uint32_t t : r.facegroups.indices) m.facegroups[t] = proposed[t];
+    if (std::all_of(m.facegroups.begin(), m.facegroups.end(), [](uint32_t g) { return g == 0; })) m.clearFaceGroups();
     m.facesDirty = true;
     doc_.undo.push(std::move(r));
     ++revision_;
@@ -1122,19 +1122,19 @@ void SculptView::applyHideShape() {
 
 namespace {
 
-// An unused group id whose colour (sf::polygroupColor, a hash of the id) stands apart from the groups already on the
+// An unused group id whose colour (sf::facegroupColor, a hash of the id) stands apart from the groups already on the
 // model: neighbouring ids can hash to nearly the same colour, and a new group the same red as the rest is no use.
 uint32_t freshGroupId(const sf::Mesh& m) {
-    std::vector<uint32_t> used(m.polygroups.begin(), m.polygroups.end());
+    std::vector<uint32_t> used(m.facegroups.begin(), m.facegroups.end());
     if (used.empty()) used.push_back(0);
     std::sort(used.begin(), used.end());
     used.erase(std::unique(used.begin(), used.end()), used.end());
-    const uint32_t first = sf::nextPolygroupId(m);
+    const uint32_t first = sf::nextFaceGroupId(m);
     uint32_t best = first;
     float bestGap = -1.0f;
     for (uint32_t id = first; id < first + 48; ++id) {
         float gap = 1e9f;
-        for (uint32_t u : used) gap = std::min(gap, glm::distance(sf::polygroupColor(id), sf::polygroupColor(u)));
+        for (uint32_t u : used) gap = std::min(gap, glm::distance(sf::facegroupColor(id), sf::facegroupColor(u)));
         if (gap > bestGap) bestGap = gap, best = id;
         if (used.size() > 64) break; // (many groups: any new id will do)
     }
@@ -1156,7 +1156,7 @@ void SculptView::applyGroupShape() {
     std::vector<uint32_t> groups(m.triangleCount());
     bool any = false;
     for (uint32_t t = 0; t < m.triangleCount(); ++t) {
-        groups[t] = m.polygroupAt(t);
+        groups[t] = m.facegroupAt(t);
         if (m.triangleHidden(t)) continue;
         const glm::uvec3& tri = m.triangles[t];
         const glm::vec3 c = (m.positions[tri.x] + m.positions[tri.y] + m.positions[tri.z]) / 3.0f;
@@ -1173,11 +1173,11 @@ void SculptView::applyPick() {
     // ZBrush's Ctrl+Shift click: show the tapped group alone, or everything again when it already is; with Hide, hide it.
     const sf::Mesh& m = doc_.mesh;
     if (pickTriangle_ >= m.triangleCount()) return;
-    const uint32_t group = m.polygroupAt(pickTriangle_);
+    const uint32_t group = m.facegroupAt(pickTriangle_);
     if (invert) {
         const std::vector<uint8_t> hidden = sf::hiddenHideGroup(m, group);
         if (!hidden.empty()) commitHidden(hidden, "Hide group");
-    } else if (sf::polygroupIsolated(m, group)) {
+    } else if (sf::facegroupIsolated(m, group)) {
         if (doc_.mesh.hasHidden()) commitHidden(std::vector<uint8_t>(doc_.mesh.triangleCount(), 0), "Show all"); // (groupOp refuses mid-stroke)
     } else {
         const std::vector<uint8_t> hidden = sf::hiddenIsolateGroup(m, group);
@@ -1245,9 +1245,9 @@ bool SculptView::redo() {
 
 void SculptView::updateBounds() {
     bounds_ = sf::AABB{};
-    for (int i = 0; i < doc_.subtoolCount(); ++i)
-        if (doc_.subtools[size_t(i)].visible || i == doc_.activeSubtool) {
-            const sf::AABB b = doc_.subtoolMesh(i).bounds();
+    for (int i = 0; i < doc_.partCount(); ++i)
+        if (doc_.parts[size_t(i)].visible || i == doc_.activePart) {
+            const sf::AABB b = doc_.partMesh(i).bounds();
             if (b.valid()) {
                 bounds_.expand(b.min);
                 bounds_.expand(b.max);
@@ -1256,8 +1256,8 @@ void SculptView::updateBounds() {
 }
 
 void SculptView::sceneChanged() {
-    for (int i = 0; i < doc_.subtoolCount(); ++i) {
-        sf::Mesh& m = doc_.subtoolMesh(i);
+    for (int i = 0; i < doc_.partCount(); ++i) {
+        sf::Mesh& m = doc_.partMesh(i);
         if (m.normals.size() != m.vertexCount()) m.recomputeAllNormals();
     }
     updateBounds();
@@ -1383,12 +1383,12 @@ void SculptView::renameLayer(int layer, const std::string& name) {
 
 std::vector<SculptView::PartInfo> SculptView::parts() const {
     std::vector<PartInfo> out;
-    for (int i = 0; i < doc_.subtoolCount(); ++i) {
+    for (int i = 0; i < doc_.partCount(); ++i) {
         PartInfo p;
-        p.name = doc_.subtools[size_t(i)].name;
-        p.triangles = doc_.subtoolMesh(i).triangleCount();
-        p.visible = doc_.subtools[size_t(i)].visible;
-        p.active = i == doc_.activeSubtool;
+        p.name = doc_.parts[size_t(i)].name;
+        p.triangles = doc_.partMesh(i).triangleCount();
+        p.visible = doc_.parts[size_t(i)].visible;
+        p.active = i == doc_.activePart;
         out.push_back(std::move(p));
     }
     return out;

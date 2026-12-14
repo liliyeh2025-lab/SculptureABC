@@ -1,9 +1,9 @@
 // SculptForge - open source digital sculpting
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Paint layers: a Photoshop-style stack of polypaint layers per mesh (SubTool).
+// Paint layers: a Photoshop-style stack of vertex paint layers per mesh (Part).
 //
-// Without paint layers Mesh::colors is the polypaint, as it always was. Once a
+// Without paint layers Mesh::colors is the vertex paint, as it always was. Once a
 // layer is added, Mesh::paintBase holds the bottom ("Base") layer, every
 // PaintLayer holds its own colour plus per-vertex coverage (alpha), and
 // Mesh::colors is the composited result that the viewport, exporters and
@@ -59,6 +59,20 @@ bool parseBlendMode(const std::string& text, BlendMode& mode);
 // Photoshop blend of `source` over `backdrop`, both display (sRGB) colours in 0..1.
 glm::vec3 blendColors(BlendMode mode, const glm::vec3& backdrop, const glm::vec3& source);
 
+// The Paint brush's blend mode (saved with the brush): the layer modes, then Erase (the Alt stroke: paint back to white,
+// a layer's coverage away). The ids are the layer modes' plus "erase".
+constexpr uint8_t kBrushBlendErase = uint8_t(kBlendModeCount);
+constexpr int kBrushBlendCount = kBlendModeCount + 1;
+const char* brushBlendId(uint8_t blend);    // "normal", ..., "difference", "erase"
+const char* brushBlendLabel(uint8_t blend); // "Normal", ..., "Difference", "Erase"
+bool parseBrushBlend(const std::string& text, uint8_t& out);
+
+// What a dab lays at a vertex or texel whose own colour is `backdrop` (linear RGB) with coverage `backdropAlpha` (1 on Base
+// and on plain paint), for paint of `color`: the layer maths (blendColors, in display space) where there is something to blend
+// with, the plain colour where there is not (a transparent layer). Normal returns `color` untouched. The caller mixes it in by
+// the dab's weight, exactly as it mixes a plain colour.
+glm::vec3 blendedPaintColor(BlendMode mode, const glm::vec3& backdrop, float backdropAlpha, const glm::vec3& color);
+
 struct PaintLayer {
     std::string name;
     std::vector<glm::vec3> color; // per vertex, linear RGB (meaningful where alpha > 0)
@@ -71,7 +85,7 @@ struct PaintLayer {
 
 // --- Stack queries ---
 bool hasPaintLayers(const Mesh& mesh);
-int paintLayerCount(const Mesh& mesh); // layers above Base (0 = plain polypaint)
+int paintLayerCount(const Mesh& mesh); // layers above Base (0 = plain vertex paint)
 // The composited colour of vertex `v` (linear RGB) from Base and the visible layers.
 glm::vec3 compositePaintVertex(const Mesh& mesh, uint32_t v);
 // Recomposites Mesh::colors for `verts` (and marks them dirty), or for every vertex.
@@ -86,16 +100,18 @@ bool paintLayerEditable(const Mesh& mesh, int layer);
 // the Paint brush always did; on a layer it lays paint over the layer's own
 // coverage ("source over"). `erase` paints Base back to white and erases a
 // layer's coverage (Alt with the Paint brush). Does nothing on a locked layer.
+// `mode` is the brush's blend mode (blendedPaintColor against the colour already there; Normal as it always was).
 // The caller records undo first (Sculptor::recordColor or capturePaintTarget).
-void paintVertex(Mesh& mesh, uint32_t v, const glm::vec3& color, float w, bool erase = false);
+void paintVertex(Mesh& mesh, uint32_t v, const glm::vec3& color, float w, bool erase = false,
+                 BlendMode mode = BlendMode::Normal);
 
 // --- Stack edits (callers push undo records; see Undo.h PaintStackUndo) ---
 // Inserts a transparent layer above `above` (-1 = Base; default: the top) and makes it active.
-// Creates the stack (Base = today's polypaint, or white) when the mesh has none. Returns its index.
+// Creates the stack (Base = today's vertex paint, or white) when the mesh has none. Returns its index.
 int addPaintLayer(Mesh& mesh, std::string name, int above = -2);
 // Copies layer `layer` (-1 = Base, as an opaque layer) to a new layer above it; returns its index.
 int duplicatePaintLayer(Mesh& mesh, int layer);
-// Deletes a layer (not Base); with the last one gone the mesh is plain polypaint again.
+// Deletes a layer (not Base); with the last one gone the mesh is plain vertex paint again.
 bool removePaintLayer(Mesh& mesh, int layer);
 // Moves a layer one place up (+1) or down (-1); Base stays at the bottom.
 bool movePaintLayer(Mesh& mesh, int layer, int direction);

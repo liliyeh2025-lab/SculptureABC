@@ -9,8 +9,8 @@
 #include "core/Commands.h"
 #include "core/Decimate.h"
 #include "core/PaintLayer.h"
-#include "core/Polygroups.h"
-#include "core/Polypaint.h"
+#include "core/FaceGroups.h"
+#include "core/VertexPaint.h"
 #include "core/Primitives.h"
 #include "core/Project.h"
 #include "io/PlyIO.h"
@@ -96,11 +96,139 @@ TEST(paint_layers_blend_maths) {
               m == BlendMode(i));
 }
 
+TEST(paint_brush_blend_modes_vertex_results) {
+    // The Paint brush's Blend mode is the layers' maths (blendColors, display space): at full weight a stroke leaves, per mode,
+    // what a full-opacity layer of that paint in that mode leaves over the same colour.
+    const glm::vec3 under(0.25f, 0.5f, 0.75f), paint(0.5f, 0.5f, 0.5f), mid(0.8f, 0.2f, 0.4f);
+    const Symmetry none{false, false, false};
+    for (int mode = 0; mode < kBlendModeCount; ++mode) {
+        const BlendMode bm = BlendMode(mode);
+        for (const glm::vec3& src : {paint, mid}) {
+            Document doc = makeDoc(makeIcosphere(3));
+            Mesh& m = doc.mesh;
+            m.ensureColors();
+            std::fill(m.colors.begin(), m.colors.end(), srgbToLinear(under));
+            const uint32_t c = nearestVertex(m, {1, 0, 0});
+            DabParams d = dabAt(m.positions[c], 0.4f);
+            d.paintBlend = bm;
+            CHECK(doc.sculptor.beginStroke(m, "Paint"));
+            CHECK(paintDab(doc.sculptor, m, doc.bvh, d, srgbToLinear(src), none) > 0);
+            doc.undo.push(doc.sculptor.endStroke());
+            const glm::vec3 want = glm::clamp(blendColors(bm, under, src), 0.0f, 1.0f);
+            CHECK(near(linearToSrgb(m.colors[c]), want, 4e-3f));
+            // ...and the same as a layer in that mode, painted Normal over the same Base.
+            Document ref = makeDoc(makeIcosphere(3));
+            ref.mesh.ensureColors();
+            std::fill(ref.mesh.colors.begin(), ref.mesh.colors.end(), srgbToLinear(under));
+            addPaintLayer(ref.mesh, "L");
+            ref.mesh.paintLayers[0].blend = bm;
+            paintVertex(ref.mesh, c, srgbToLinear(src), 1.0f);
+            CHECK(near(m.colors[c], ref.mesh.colors[c], 4e-3f));
+            // Untouched vertices stay as they were.
+            CHECK(m.colors[nearestVertex(m, {-1, 0, 0})] == srgbToLinear(under));
+        }
+    }
+    // Spot values (display space): Multiply 0.5 grey over (.25,.5,.75), Screen, Overlay, Add, Darken, Lighten.
+    auto lay = [&](BlendMode bm, float w = 1.0f) {
+        Mesh m = makeIcosphere(2);
+        m.ensureColors();
+        std::fill(m.colors.begin(), m.colors.end(), srgbToLinear(under));
+        paintVertex(m, 0, srgbToLinear(paint), w, false, bm);
+        return linearToSrgb(m.colors[0]);
+    };
+    CHECK(near(lay(BlendMode::Normal), paint, 4e-3f));
+    CHECK(near(lay(BlendMode::Multiply), glm::vec3(0.125f, 0.25f, 0.375f), 4e-3f));
+    CHECK(near(lay(BlendMode::Screen), glm::vec3(0.625f, 0.75f, 0.875f), 4e-3f));
+    CHECK(near(lay(BlendMode::Overlay), under, 4e-3f)); // 50% grey is neutral
+    CHECK(near(lay(BlendMode::Add), glm::vec3(0.75f, 1.0f, 1.0f), 4e-3f));
+    CHECK(near(lay(BlendMode::Darken), glm::vec3(0.25f, 0.5f, 0.5f), 4e-3f));
+    CHECK(near(lay(BlendMode::Lighten), glm::vec3(0.5f, 0.5f, 0.75f), 4e-3f));
+    // A weight below 1 takes the blended colour in by that share, as Normal takes its paint.
+    const glm::vec3 half = lay(BlendMode::Multiply, 0.5f);
+    CHECK(near(half, linearToSrgb(glm::mix(srgbToLinear(under), srgbToLinear(glm::vec3(0.125f, 0.25f, 0.375f)), 0.5f)), 6e-3f));
+    // Normal is exactly what it always was.
+    Mesh a = makeIcosphere(2), b = makeIcosphere(2);
+    a.ensureColors();
+    b.ensureColors();
+    paintVertex(a, 3, srgbToLinear(mid), 0.37f);
+    paintVertex(b, 3, srgbToLinear(mid), 0.37f, false, BlendMode::Normal);
+    CHECK(a.colors == b.colors);
+}
+
+TEST(paint_brush_blend_modes_keep_shape_symmetry_and_mask_invariant) {
+    // The promises a colour brush makes in every mode: the shape never moves, X symmetry paints both sides the same, a masked
+    // vertex keeps its colour, and the colour stays inside the displayable range.
+    for (int mode = 0; mode < kBlendModeCount; ++mode) {
+        Document doc = makeDoc(makeIcosphere(4));
+        Mesh& m = doc.mesh;
+        m.ensureColors();
+        for (uint32_t v = 0; v < m.vertexCount(); ++v) m.colors[v] = srgbToLinear(glm::vec3(0.3f + 0.4f * m.positions[v].y * m.positions[v].y));
+        const std::vector<glm::vec3> before = m.colors, shape = m.positions;
+        m.ensureMask();
+        const uint32_t masked = nearestVertex(m, {0.9f, 0.3f, 0.0f});
+        m.mask[masked] = 1.0f;
+        DabParams d = dabAt(glm::vec3(0.9f, 0.0f, 0.0f), 0.6f);
+        d.paintBlend = BlendMode(mode);
+        CHECK(doc.sculptor.beginStroke(m, "Paint"));
+        CHECK(paintDab(doc.sculptor, m, doc.bvh, d, srgbToLinear(glm::vec3(0.9f, 0.5f, 0.1f)), Symmetry{true, false, false}) > 0);
+        doc.undo.push(doc.sculptor.endStroke());
+        CHECK(m.positions == shape);
+        CHECK(m.colors[masked] == before[masked]);
+        size_t changedPairs = 0;
+        for (uint32_t v = 0; v < m.vertexCount(); ++v) {
+            CHECK(glm::all(glm::greaterThanEqual(m.colors[v], glm::vec3(-1e-4f))) && glm::all(glm::lessThanEqual(m.colors[v], glm::vec3(1.0001f))));
+            if (m.colors[v] == before[v] || v == masked) continue;
+            const uint32_t twin = nearestVertex(m, m.positions[v] * glm::vec3(-1, 1, 1));
+            if (glm::distance(m.positions[twin], m.positions[v] * glm::vec3(-1, 1, 1)) > 1e-4f || twin == masked) continue;
+            ++changedPairs;
+            CHECK(near(m.colors[twin], m.colors[v], 2e-3f));
+        }
+        CHECK(changedPairs > 50);
+    }
+}
+
+TEST(paint_brush_blend_modes_on_layers) {
+    Document doc = makeDoc(makeIcosphere(3));
+    Mesh& m = doc.mesh;
+    CommandRegistry reg;
+    CHECK(reg.execute(doc, "paint_fill", {{"color", std::string("#808080")}}).ok);
+    CHECK(reg.execute(doc, "paint_layer_add", {{"name", std::string("Ink")}}).ok);
+    const uint32_t a = nearestVertex(m, {1, 0, 0}), b = nearestVertex(m, {0, 1, 0});
+    const glm::vec3 first = srgbToLinear(glm::vec3(0.8f, 0.4f, 0.2f)), second = srgbToLinear(glm::vec3(0.5f, 0.5f, 0.5f));
+    paintVertex(m, a, first, 1.0f);
+    // On a transparent spot the blend has nothing in the layer to work with: the paint goes down as it is, so the layer still
+    // darkens what is below it only by its own mode (Normal here).
+    paintVertex(m, b, second, 1.0f, false, BlendMode::Multiply);
+    CHECK(nearF(m.paintLayers[0].alpha[b], 1.0f) && near(m.paintLayers[0].color[b], second, 1e-4f));
+    // Where the layer already has colour at full coverage, Multiply multiplies that colour.
+    paintVertex(m, a, second, 1.0f, false, BlendMode::Multiply);
+    CHECK(near(linearToSrgb(m.paintLayers[0].color[a]), glm::vec3(0.4f, 0.2f, 0.1f), 5e-3f));
+    CHECK(m.paintBase[a] == m.paintBase[b]); // Base untouched
+    // Half coverage: the blend counts for that share, the rest is the plain paint.
+    m.paintLayers[0].alpha[b] = 0.5f;
+    m.paintLayers[0].color[b] = srgbToLinear(glm::vec3(0.8f, 0.8f, 0.8f));
+    paintVertex(m, b, second, 1.0f, false, BlendMode::Multiply);
+    CHECK(nearF(m.paintLayers[0].alpha[b], 1.0f));
+    CHECK(near(linearToSrgb(m.paintLayers[0].color[b]), glm::vec3(0.45f), 1.5e-2f)); // between 0.5 (plain) and 0.4 (Multiply)
+    // Erase (Alt) ignores the mode.
+    paintVertex(m, a, second, 1.0f, true, BlendMode::Multiply);
+    CHECK(m.paintLayers[0].alpha[a] < 1e-4f);
+    // The brush's ids.
+    uint8_t id = 0;
+    CHECK(parseBrushBlend("Soft Light", id) && id == uint8_t(BlendMode::SoftLight));
+    CHECK(parseBrushBlend("erase", id) && id == kBrushBlendErase && std::string(brushBlendLabel(id)) == "Erase");
+    CHECK(!parseBrushBlend("sparkle", id));
+    for (int i = 0; i < kBrushBlendCount; ++i) {
+        uint8_t back = 255;
+        CHECK(parseBrushBlend(brushBlendId(uint8_t(i)), back) && back == i);
+    }
+}
+
 TEST(paint_layers_compositing) {
     Mesh m = makeIcosphere(2);
     m.ensureColors(lin(0.8f, 0.4f, 0.2f));
     const std::vector<glm::vec3> before = m.colors;
-    // One layer added and removed again: the polypaint is exactly what it was.
+    // One layer added and removed again: the vertex paint is exactly what it was.
     CHECK(addPaintLayer(m, "Temp") == 0 && hasPaintLayers(m) && m.paintBase == before);
     CHECK(m.colors == before); // a fresh layer is transparent
     CHECK(removePaintLayer(m, 0) && !hasPaintLayers(m) && m.paintBase.empty());
@@ -268,7 +396,7 @@ TEST(paint_layers_commands_and_undo) {
     CHECK(same && near(linearToSrgb(m.paintBase[0]), kRed, 3e-3f));
     CHECK(reg.execute(doc, "undo").ok && sameStack(m, three));
 
-    // Flatten: plain polypaint that looks the same; undo brings the layers back.
+    // Flatten: plain vertex paint that looks the same; undo brings the layers back.
     CHECK(reg.execute(doc, "paint_layer_flatten").ok && m.paintLayers.empty() && m.paintBase.empty());
     CHECK(m.colors == look);
     CHECK(reg.execute(doc, "undo").ok && sameStack(m, three));
@@ -299,19 +427,19 @@ TEST(paint_layers_project_round_trip) {
     CHECK(reg.execute(doc, "paint_fill", {{"color", std::string("#00ff00")}}).ok);
     CHECK(reg.execute(doc, "paint_layer_set", {{"visible", false}, {"locked", true}}).ok);
     CHECK(reg.execute(doc, "paint_layer_select", {{"index", 0.0}}).ok);
-    // A second SubTool without paint layers.
-    doc.addSubtool(makeIcosphere(1), "Plain", false);
+    // A second Part without paint layers.
+    doc.addPart(makeIcosphere(1), "Plain", false);
 
     const std::string path = tempPath("sf_paint_layers.sfproj");
     std::string err;
     CHECK(saveProject(path, doc, err));
     Document back;
     CHECK(loadProject(path, back, err));
-    CHECK(back.subtoolCount() == 2);
+    CHECK(back.partCount() == 2);
     CHECK(sameStack(back.mesh, doc.mesh));
     CHECK(back.mesh.paintLayers[0].blend == BlendMode::Overlay && back.mesh.paintLayers[0].opacity == 0.75f);
     CHECK(!back.mesh.paintLayers[1].visible && back.mesh.paintLayers[1].locked && back.mesh.activePaintLayer == 0);
-    CHECK(back.subtools[1].mesh.paintLayers.empty());
+    CHECK(back.parts[1].data->mesh.paintLayers.empty());
     // Undo after loading has no history, but painting works on the loaded stack.
     CHECK(reg.execute(back, "paint_fill", {{"color", std::string("#ffffff")}}).ok);
     CHECK(reg.execute(back, "undo").ok && sameStack(back.mesh, doc.mesh));
@@ -319,8 +447,8 @@ TEST(paint_layers_project_round_trip) {
 
     // Exports carry the composited colours (what the viewport shows).
     const std::string ply = tempPath("sf_paint_layers.ply");
-    CHECK(reg.execute(doc, "subtool_select", {{"index", 0.0}}).ok);
-    CHECK(reg.execute(doc, "subtool_visibility", {{"index", 1.0}}).ok); // hide "Plain"
+    CHECK(reg.execute(doc, "part_select", {{"index", 0.0}}).ok);
+    CHECK(reg.execute(doc, "part_visibility", {{"index", 1.0}}).ok); // hide "Plain"
     CHECK(reg.execute(doc, "export_ply", {{"path", ply}}).ok);
     Mesh loaded;
     SplatCloud splats;
@@ -369,10 +497,10 @@ TEST(paint_layers_topology_changes) {
     grown.rebuildTopology();
     CHECK(grown.paintLayers.empty() && grown.paintBase.empty() && grown.hasColors() && grown.activePaintLayer == -1);
 
-    // Duplicating a SubTool copies its layers.
+    // Duplicating a Part copies its layers.
     Document doc = makeDoc(m);
     CommandRegistry reg;
-    CHECK(reg.execute(doc, "subtool_duplicate").ok && doc.mesh.paintLayers.size() == 1 && doc.mesh.paintLayers[0].name == "Spots");
+    CHECK(reg.execute(doc, "part_duplicate").ok && doc.mesh.paintLayers.size() == 1 && doc.mesh.paintLayers[0].name == "Spots");
 }
 
 TEST(paint_layers_dab_cost_on_big_mesh) {

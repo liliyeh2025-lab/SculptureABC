@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The Blender bridge: SculptForge and the SculptForge add-on for Blender
-// (addons/blender) exchange meshes through a per-user folder, the way GoZ apps
-// do with ZBrush. Meshes travel as .GoZ files (io/GozIO.h: quads, UVs,
-// polypaint, mask, polygroups); a small JSON manifest per direction lists the
+// (addons/blender) exchange meshes through a per-user folder, the way Bridge apps
+// do . Meshes travel as Bridge files (io/BridgeIO.h: quads, UVs,
+// vertex paint, mask, face groups); a small JSON manifest per direction lists the
 // objects, their Blender names and transforms, and a revision number so each
 // side sees what is new. No sockets: each side polls the other's manifest.
 // docs/blender.md describes the folder and the manifest.
 //
-//   <root>/to_sculptforge/manifest.json + r<rev>_<k>.GoZ   written by Blender
-//   <root>/to_blender/manifest.json     + r<rev>_<k>.GoZ   written by SculptForge
+//   <root>/to_sculptforge/manifest.json + r<rev>_<k>.<ext>   written by Blender
+//   <root>/to_blender/manifest.json     + r<rev>_<k>.<ext>   written by SculptForge
 //   <root>/app.json    where SculptForge is installed (the add-on starts it)
 //   <root>/alive.json  SculptForge's heartbeat, so the add-on knows it is running
 #pragma once
 
+#include "core/Splats.h"
 #include "io/MeshObject.h"
 
 #include <glm/glm.hpp>
@@ -27,11 +28,25 @@ namespace sf {
 
 // One object in a manifest.
 struct BridgeObject {
-    std::string name;            // the Blender object name (UTF-8, exact): the SubTool's gozName
-    std::string file;            // .GoZ file name inside the manifest's folder
+    std::string name;            // the Blender object name (UTF-8, exact): the Part's bridgeName
+    std::string file;            // Bridge file name inside the manifest's folder
     bool hasMatrix = false;      // the mesh is in object space and `matrix` places it in the scene
     glm::dmat4 matrix{1.0};      // Blender's matrix_world (Z-up, metres; glm column-major)
-    std::string shapes;          // optional: blend shapes file (writeBridgeShapes) beside the .GoZ
+    std::string shapes;          // optional: blend shapes file (writeBridgeShapes) beside the Bridge
+    // Optional: Divide levels for the Multires modifier (io/BlenderMultires.h). `file` then holds the base mesh,
+    // `levelsTop` the top level and `levelsPure` the same level without detail (Bridge files).
+    int levels = 0;
+    std::string levelsTop, levelsPure;
+};
+
+// A Gaussian splat capture in a manifest ("splats", beside "objects": older readers skip the key). The file is a
+// standard 3DGS PLY (SH kept) holding the splats as they are in the object's own space, so nothing is rotated or
+// baked on the way; `matrix` places the object, as for meshes.
+struct BridgeSplats {
+    std::string name;            // the Blender object name
+    std::string file;            // PLY file name inside the manifest's folder
+    bool hasMatrix = false;
+    glm::dmat4 matrix{1.0};      // Blender's matrix_world (Z-up, metres)
 };
 
 struct BridgeManifest {
@@ -39,6 +54,7 @@ struct BridgeManifest {
     std::string sender;          // "blender" or "sculptforge"
     std::string senderVersion;
     std::vector<BridgeObject> objects;
+    std::vector<BridgeSplats> splats;
 };
 
 // The exchange folder: $SCULPTFORGE_BLENDER_EXCHANGE, else <app data>/blender
@@ -64,8 +80,14 @@ bool readBridgeManifest(const std::string& path, BridgeManifest& out, std::strin
 glm::dvec3 blenderToSculptForge(const glm::dvec3& p);
 glm::dvec3 sculptForgeToBlender(const glm::dvec3& p);
 glm::dmat4 blenderMatrixToSculptForge(const glm::dmat4& m);
+// A splat object's placement: SculptForge's SplatCloud::transform for splats in a Blender object's space with
+// matrix_world `m` (the axes turn the object into the scene; the splats themselves stay as they are, so
+// view-dependent colour keeps pointing the right way). Scale is made uniform (the cube root of |det|) and the
+// rotation orthonormal: a splat cloud's placement cannot hold more. And back.
+glm::mat4 splatPlacementFromBlender(const glm::dmat4& m);
+glm::dmat4 splatMatrixToBlender(const glm::mat4& placement);
 
-// Blend shapes (sculpt layers) for the add-on's shape keys, sent beside an object's .GoZ (which then holds the base
+// Blend shapes (sculpt layers) for the add-on's shape keys, sent beside an object's Bridge (which then holds the base
 // shape, every layer at zero). Little endian: "SFSHAPES", u32 version 1, u32 vertex count, u32 shape count, then per
 // shape u32 name length, the name (UTF-8), f32 weight, u32 count N, u32[N] vertex indices, f32[3N] offsets in
 // Blender's axes (Z up, metres, world space).
@@ -77,17 +99,25 @@ struct BridgeShape {
 };
 bool writeBridgeShapes(const std::string& path, const Mesh& mesh, std::string& error);
 bool readBridgeShapes(const std::string& path, uint32_t& vertexCount, std::vector<BridgeShape>& out, std::string& error);
+// Sculpt layers on `mesh` from shape keys: the mesh's positions are the Basis (the base shape), each shape a layer
+// of its offsets (Blender's axes; `linear` is the object's matrix as SculptForge uses it, applied to the offsets),
+// named and weighted like the key. Replaces the mesh's layers.
+void setLayersFromShapes(Mesh& mesh, const std::vector<BridgeShape>& shapes, const glm::dmat3& linear);
 
-// Loads what Blender sent (<root>/to_sculptforge): every object's .GoZ, moved by its matrix into place, named
-// after its Blender object. `manifest` receives the manifest (for its revision).
+// Loads what Blender sent (<root>/to_sculptforge): every object's Bridge, moved by its matrix into place, named
+// after its Blender object. `manifest` receives the manifest (for its revision). A Gaussian splat object goes to
+// `splats` (the first one: a scene holds one capture) when it is given, with its placement and name; `splatsFound`
+// says one arrived.
 bool blenderReceive(const std::string& root, std::vector<MeshObject>& out, BridgeManifest* manifest,
-                    std::string& message);
+                    std::string& message, SplatCloud* splats = nullptr, bool* splatsFound = nullptr);
 
 // Writes the objects to <root>/to_blender (world space, so the add-on puts each mesh back into its object's own
 // space) with the next revision, and removes the files of earlier sends. Names are kept exactly (duplicates
 // get .001, .002... as Blender would name them); `sentNames` receives them.
+// `splats` (when not empty) goes along as a PLY with its placement; the cloud's name is the Blender object's.
 bool blenderSend(const std::vector<MeshObjectRef>& objects, const std::string& root, std::string& message,
-                 std::vector<std::string>* sentNames = nullptr, int64_t* revision = nullptr);
+                 std::vector<std::string>* sentNames = nullptr, int64_t* revision = nullptr,
+                 const SplatCloud* splats = nullptr);
 
 // Modification time of a file (0 when missing), for cheap polling.
 long long bridgeFileTime(const std::string& path);

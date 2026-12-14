@@ -10,7 +10,6 @@
 #include <string>
 
 constexpr GLenum GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
-constexpr GLenum GL_BACK = 0x0405;
 
 #define SCULPTURE_GLES3_FUNCTIONS(X)                                                        \
     X(void, Clear, GLbitfield)                                                               \

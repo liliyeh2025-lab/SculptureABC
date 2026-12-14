@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ai/BrushAssistant.h"
 #include "ai/AiPolicy.h"
+#include "ai/Consent.h"
 
 #include "ai/Http.h"
+#include "ai/Oidc.h"
+#include "ai/Providers.h"
+#include "ai/Secrets.h"
+#include "core/ManagedPolicy.h"
 #include "core/BrushLibrary.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -100,18 +107,24 @@ const char* AiSettings::providerName(Provider provider) {
 std::string AiSettings::resolvedKey() const {
     if (provider == Provider::Free) return {};
     if (!apiKey.empty()) return apiKey;
-    const char* env = std::getenv(provider == Provider::Anthropic ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
+    const std::string id = providerId(*this);
+    if (std::string k = secrets::cached(secrets::presetAccount(id)); !k.empty()) return k;
+    const ProviderPreset* p = findProviderPreset(id);
+    const char* name = p && *p->keyEnv ? p->keyEnv : provider == Provider::Anthropic ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
+    const char* env = std::getenv(name);
     return env ? env : "";
 }
 
 std::string AiSettings::resolvedFalKey() const {
     if (!falKey.empty()) return falKey;
+    if (std::string k = secrets::cached(secrets::kFal); !k.empty()) return k;
     const char* env = std::getenv("FAL_KEY");
     return env ? env : "";
 }
 
 std::string AiSettings::resolvedHfToken() const {
     if (!hfToken.empty()) return hfToken;
+    if (std::string k = secrets::cached(secrets::kHuggingFace); !k.empty()) return k;
     for (const char* name : {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"})
         if (const char* env = std::getenv(name)) return env;
     return {};
@@ -119,48 +132,66 @@ std::string AiSettings::resolvedHfToken() const {
 
 std::string AiSettings::resolvedMeshyKey() const {
     if (!meshyKey.empty()) return meshyKey;
+    if (std::string k = secrets::cached(secrets::kMeshy); !k.empty()) return k;
     const char* env = std::getenv("MESHY_API_KEY");
     return env ? env : "";
 }
 
+std::string AiSettings::resolvedHyper3dKey() const {
+    if (!hyper3dKey.empty()) return hyper3dKey;
+    return secrets::cached(secrets::kHyper3d);
+}
+
+std::string AiSettings::resolvedTripoKey() const {
+    if (!tripoKey.empty()) return tripoKey;
+    return secrets::cached(secrets::kTripo);
+}
+
 Json AiSettings::toJson() const {
     Json j = Json::object();
+    // (no keys: they are in the keychain, ai/Secrets.h)
     j.set("provider", providerName(provider));
+    j.set("preset", providerId(*this)); // (also marks a file from 0.11.4 on: see fromJson)
     j.set("endpoint", endpoint);
     j.set("model", model);
-    j.set("apiKey", apiKey);
     j.set("effort", effort);
     j.set("generatorService", generatorService);
     j.set("generatorCommand", generatorCommand);
-    j.set("hfToken", hfToken);
     j.set("hfModel", hfModel);
     j.set("hfModelChosen", hfModelChosen);
     j.set("hunyuanNoticeShown", hunyuanNoticeShown);
-    j.set("falKey", falKey);
+    Json allowed = Json::array();
+    for (const std::string& id : sendAllowed) allowed.push(id);
+    j.set("sendAllowed", allowed);
     j.set("falModel", falModel);
     j.set("falEndpoint", falEndpoint);
-    j.set("meshyKey", meshyKey);
     j.set("meshyModel", meshyModel);
     j.set("meshyEndpoint", meshyEndpoint);
+    j.set("hyper3dTier", hyper3dTier);
+    j.set("tripoModel", tripoModel);
     j.set("comfyUrl", comfyUrl);
+    j.set("comfyMaxImageSide", comfyMaxImageSide);
     j.set("comfyImageWorkflow", comfyImageWorkflow);
     j.set("comfyTextWorkflow", comfyTextWorkflow);
     j.set("enabled", enabled);
+    j.set("liveControl", liveControl);
     return j;
 }
 
 AiSettings AiSettings::fromJson(const Json& j) {
     // Settings saved before the free tier existed defaulted to Anthropic; without
     // a key they never worked, so those move to Free.
+    // (Files with a "preset" are newer: their key is in the keychain, not missing.)
     Provider p = providerFromName(j["provider"].asString());
-    if (p == Provider::Anthropic && j["apiKey"].asString().empty() && !std::getenv("ANTHROPIC_API_KEY") &&
+    if (p == Provider::Anthropic && !j.has("preset") && j["apiKey"].asString().empty() && !std::getenv("ANTHROPIC_API_KEY") &&
         j["endpoint"].asString() == kAnthropicUrl)
         p = Provider::Free;
     AiSettings s = defaults(p);
     const bool keepEndpoint = p == providerFromName(j["provider"].asString());
     if (keepEndpoint && !j["endpoint"].asString().empty()) s.endpoint = j["endpoint"].asString();
     if (keepEndpoint && !j["model"].asString().empty()) s.model = j["model"].asString();
-    s.apiKey = j["apiKey"].asString();
+    if (keepEndpoint && findProviderPreset(j["preset"].asString())) s.preset = j["preset"].asString();
+    s.apiKey = j["apiKey"].asString(); // (an older ai.json's key: moved to the keychain, ai/Secrets.h)
     if (!j["effort"].asString().empty()) s.effort = j["effort"].asString();
     s.generatorCommand = j["generatorCommand"].asString();
     auto text = [&](const char* key, std::string& field) {
@@ -175,16 +206,22 @@ AiSettings AiSettings::fromJson(const Json& j) {
                                                   : !savedModel.empty() && (savedModel != "trellis-2" || !s.hfToken.empty());
     if (s.hfModelChosen && !savedModel.empty()) s.hfModel = savedModel;
     s.hunyuanNoticeShown = j["hunyuanNoticeShown"].asBool();
+    for (const auto& id : j["sendAllowed"].items())
+        if (id.isString() && !id.asString().empty()) s.sendAllowed.push_back(id.asString());
     text("falKey", s.falKey);
     text("falModel", s.falModel);
     text("falEndpoint", s.falEndpoint);
     text("meshyKey", s.meshyKey);
     text("meshyModel", s.meshyModel);
     text("meshyEndpoint", s.meshyEndpoint);
+    text("hyper3dTier", s.hyper3dTier); // (never a key: the keychain only)
+    text("tripoModel", s.tripoModel);
     text("comfyUrl", s.comfyUrl);
+    s.comfyMaxImageSide = std::clamp(int(j["comfyMaxImageSide"].asNumber(1024)), 1024, 2048);
     s.comfyImageWorkflow = j["comfyImageWorkflow"].asString();
     s.comfyTextWorkflow = j["comfyTextWorkflow"].asString();
     s.enabled = j["enabled"].asBool(true);
+    s.liveControl = j["liveControl"].asBool(false);
     return s;
 }
 
@@ -274,11 +311,41 @@ ChatMessage composeUserMessage(const std::string& request, const BrushRecipe* cu
     return m;
 }
 
+std::string nameForReply(const std::vector<BrushRecipe>& brushes, const std::string& name, const std::string& refinedFrom) {
+    const auto taken = [&](const std::string& n) {
+        for (const BrushRecipe& b : brushes)
+            if (b.name == n) return true;
+        return false;
+    };
+    constexpr const char* kRefined = " (refined)";
+    const auto endsRefined = [&](const std::string& n) {
+        const size_t k = std::strlen(kRefined);
+        return n.size() > k && n.compare(n.size() - k, k, kRefined) == 0;
+    };
+    if (!taken(name)) return name;
+    if (!refinedFrom.empty() && name == refinedFrom && endsRefined(name)) return name; // (our own copy: updated in place)
+    std::string base = name;
+    if (!refinedFrom.empty() && name == refinedFrom) {
+        base += kRefined;
+        if (!taken(base) || endsRefined(base)) return base;
+    }
+    for (int i = 2;; ++i) {
+        std::string n = base + " (" + std::to_string(i) + ")";
+        if (!taken(n)) return n;
+    }
+}
+
 std::string requestUrl(const AiSettings& s) { return s.endpoint; }
 
 std::vector<std::string> requestHeaders(const AiSettings& s) {
     std::vector<std::string> h = {"Content-Type: application/json"};
     const std::string key = s.resolvedKey();
+    // The studio sign-in goes to the studio's own gateway (core/ManagedPolicy.h signIn.useFor), instead of a key.
+    if (const std::string bearer = oidc::bearerHeaderFor(requestUrl(s)); !bearer.empty()) {
+        h.push_back(bearer);
+        if (s.provider == AiSettings::Provider::Anthropic) h.push_back("anthropic-version: 2023-06-01");
+        return h;
+    }
     if (s.provider == AiSettings::Provider::Anthropic) {
         h.push_back("x-api-key: " + key);
         h.push_back("anthropic-version: 2023-06-01");
@@ -388,6 +455,8 @@ std::vector<std::string> listModels(const AiSettings& s, std::string& error) {
         error = aiOffError();
         return out;
     }
+    if (!aiRequestAllowed(providerId(s), modelsUrl(s.endpoint), error)) return out;
+    if (!checkSendAllowed(s, brushTarget(s), error)) return out; // (the first-use notice, ai/Consent.h)
     HttpResponse r = httpRequest("GET", modelsUrl(s.endpoint), requestHeaders(s), {}, 5);
     if (!r.error.empty()) {
         error = "Nothing is answering at " + s.endpoint + " - is Ollama or LM Studio running? (" + r.error + ")";
@@ -409,6 +478,7 @@ std::string smallestOllamaModel(std::string& error) {
         error = aiOffError();
         return {};
     }
+    if (!aiRequestAllowed("ollama", "http://localhost:11434/api/tags", error)) return {};
     HttpResponse r = httpRequest("GET", "http://localhost:11434/api/tags", {}, {}, 2);
     Json j;
     if (r.status != 200 || !Json::parse(r.body, j, error)) return {};
@@ -424,6 +494,14 @@ std::string smallestOllamaModel(std::string& error) {
     return best;
 }
 
+bool aiRequestAllowed(const std::string& id, const std::string& url, std::string& error) {
+    if (!aiEnabled()) return (error = aiOffError(), false);
+    if (!policy::aiProviderAllowed(id, &error) || !policy::aiEndpointAllowed(url, &error)) return false;
+    if (policy::current().requireSignIn && oidc::state() != oidc::State::SignedIn)
+        return (error = "Sign in with your studio account first (Preferences > AI > Studio sign-in)", false);
+    return true;
+}
+
 BrushSuggestion requestBrush(const AiSettings& s, const std::vector<ChatMessage>& history,
                              std::string* rawAssistantJson) {
     if (!aiEnabled()) {
@@ -431,11 +509,13 @@ BrushSuggestion requestBrush(const AiSettings& s, const std::vector<ChatMessage>
         out.error = aiOffError();
         return out;
     }
-    if (s.provider == AiSettings::Provider::Anthropic && s.resolvedKey().empty()) {
+    if (BrushSuggestion out; !aiRequestAllowed(providerId(s), requestUrl(s), out.error)) return out;
+    if (s.provider == AiSettings::Provider::Anthropic && s.resolvedKey().empty() && !oidc::usesSignIn(requestUrl(s))) {
         BrushSuggestion out;
         out.error = "No Anthropic API key - add one in AI settings or set ANTHROPIC_API_KEY, or switch to Free.";
         return out;
     }
+    if (BrushSuggestion out; !checkSendAllowed(s, brushTarget(s), out.error)) return out; // nothing sent before Allow
     const std::string body = buildRequestBody(s, history);
     HttpResponse r = httpPostJson(requestUrl(s), requestHeaders(s), body);
     if (s.provider == AiSettings::Provider::Free) {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Screen-space selection shapes shared by the lasso and rectangle tools
-// (ZBrush MaskLasso / MaskRect and SelectRect / SelectLasso). Shapes live in
+// (MaskLasso / MaskRect and SelectRect / SelectLasso). Shapes live in
 // normalised device coordinates (-1..1, y up) under a view-projection
 // matrix; the commands take that matrix as 16 numbers ("view_proj") and the
 // lasso as "x0 y0 x1 y1 ..." ("points").
@@ -19,7 +19,7 @@
 namespace sf {
 
 // A closed polygon with a fast inside test (even-odd rule, so a lasso that
-// crosses itself leaves the doubly-enclosed parts out, as ZBrush does).
+// crosses itself leaves the doubly-enclosed parts out).
 // Edges are bucketed into horizontal bands, so testing a vertex only walks
 // the few edges near its height even for a long lasso.
 class ScreenPolygon {
@@ -36,6 +36,21 @@ private:
     std::vector<std::vector<uint32_t>> bands_; // edge i runs from points_[i] to points_[i + 1]
     bool valid_ = false;
 };
+
+// The Circle tools (Mask, Select, Cut; #213): an ellipse dragged out in any flat space (window pixels in the app). By
+// default the press is the centre and the cursor a point on the rim's box; `fromCorner` makes the press and the cursor
+// opposite corners of the box instead. `round` keeps it a circle: from the centre its radius is the cursor's distance,
+// from a corner the box becomes the square the longer side makes (it grows toward the cursor).
+struct DragEllipse {
+    glm::vec2 centre{0.0f};
+    glm::vec2 radius{0.0f}; // per axis, never negative
+    bool valid() const { return radius.x > 0.0f && radius.y > 0.0f; }
+};
+DragEllipse dragEllipse(glm::vec2 press, glm::vec2 cursor, bool fromCorner, bool round);
+// The ellipse as a closed polygon (counter-clockwise, `segments` points), the shape the lasso commands take. 128
+// segments keep the rim within 0.03% of its radius.
+constexpr int kEllipseSegments = 128;
+std::vector<glm::vec2> ellipsePolygon(const DragEllipse& e, int segments = kEllipseSegments);
 
 // Projects a world point; false when it lies behind the camera.
 bool projectToNdc(const glm::mat4& viewProj, const glm::vec3& p, glm::vec2& ndc);

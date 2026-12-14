@@ -1,23 +1,30 @@
 # Maintainer: The SculptForge contributors <https://github.com/islandmed/SculptForge>
 pkgname=sculptforge
-pkgver=0.10.9
+pkgver=0.16.13
 pkgrel=1
-pkgdesc="Free, open-source digital sculpting app with ZBrush-style keys available, for artists and game pipelines"
+pkgdesc="Free, open-source digital sculpting app with classic sculpting keys, for artists and game pipelines"
 arch=('x86_64' 'aarch64')
 url="https://sculptforge.app/"
 license=('GPL-3.0-or-later')
-depends=('sdl3' 'curl' 'gcc-libs' 'glibc' 'libglvnd')
+depends=('sdl3>=3.4.18' 'curl' 'zstd' 'libgcc' 'libstdc++' 'glibc' 'libglvnd' 'hicolor-icon-theme')
+# sdl3 3.4.18: Wayland pens (one pen across proximity changes, the eraser end; cmake/Dependencies.cmake).
+# libglvnd: SDL3 opens libGL at run time, so namcap can't see the need (its one warning, expected).
 makedepends=('cmake')
 optdepends=('ollama: local AI for the Brush Lab'
             'ffmpeg: recording demo videos (sculptforge --record)')
 _imgui=1.91.9
 _glm=1.0.1
+_wasmtime=51.0.1 # the plugin sandbox (cmake/Fetch.cmake pins the same archives)
 source=("$pkgname-$pkgver.tar.gz::https://github.com/islandmed/SculptForge/archive/refs/tags/v$pkgver.tar.gz"
         "imgui-$_imgui.tar.gz::https://github.com/ocornut/imgui/archive/refs/tags/v$_imgui.tar.gz"
         "glm-$_glm.tar.gz::https://github.com/g-truc/glm/archive/refs/tags/$_glm.tar.gz")
-sha256sums=('263993866628937361163df85503dfaba6d5776511308c35d538d0765a6876aa'
+sha256sums=('784fb2e406e1dbd81bf07ba8a9be0bf87e4e841648fabb29a1d6ac9e8e054db7'
             '3872a5f90df78fced023c1945f4466b654fd74573370b77b17742149763a7a7c'
             '9f3174561fd26904b23f0db5e560971cbf9b3cbda0b280f04d5c379d03bf234c')
+source_x86_64=("https://github.com/bytecodealliance/wasmtime/releases/download/v$_wasmtime/wasmtime-v$_wasmtime-x86_64-linux-c-api.tar.xz")
+source_aarch64=("https://github.com/bytecodealliance/wasmtime/releases/download/v$_wasmtime/wasmtime-v$_wasmtime-aarch64-linux-c-api.tar.xz")
+sha256sums_x86_64=('a568e7d5e9beb8cd46960dd704409c7ca25d66933549601d3a4351daf4c64ede')
+sha256sums_aarch64=('5473bceff8baa3e8dea1ee9f2ff293caf46d0e6eaef2ded999bd3479d9c90bef')
 
 build() {
   cmake -S "SculptForge-$pkgver" -B build \
@@ -25,16 +32,18 @@ build() {
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DSCULPTFORGE_USE_SYSTEM_SDL=ON \
     -DSCULPTFORGE_UPDATE_CHECK=OFF \
+    -DSCULPTFORGE_BUILD_TESTS=OFF \
     -DSCULPTFORGE_WEBRTC=OFF \
+    -DSCULPTFORGE_MOLD=OFF \
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
     -DFETCHCONTENT_SOURCE_DIR_IMGUI="$srcdir/imgui-$_imgui" \
-    -DFETCHCONTENT_SOURCE_DIR_GLM="$srcdir/glm-$_glm"
+    -DFETCHCONTENT_SOURCE_DIR_GLM="$srcdir/glm-$_glm" \
+    -DFETCHCONTENT_SOURCE_DIR_WASMTIME_LINUX_${CARCH^^}="$srcdir/wasmtime-v$_wasmtime-$CARCH-linux-c-api"
   cmake --build build
 }
 
-check() {
-  ctest --test-dir build --output-on-failure -LE ui
-}
+# No check(): the test suite needs the repository (demo assets, git history) that the tag tarball leaves out; the
+# release workflow runs it on these sources and smoke-tests the packages before the tag is published.
 
 package() {
   DESTDIR="$pkgdir" cmake --install build

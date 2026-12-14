@@ -1,8 +1,8 @@
 // SculptureABC - SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Face group colours drawn over the renderer's picture. Upstream's renderer looks each triangle's group up by
-// gl_PrimitiveID, which GLSL ES 3.00 (WebGL2) lacks: render/GLCompat.cpp turns it into 0, and every cluster then
-// takes its first triangle's colour. This pass colours the triangles itself instead: the mesh's own positions and
+// gl_PrimitiveID, which GLSL ES 3.00 (WebGL2) lacks, so its GLES 3.0 tier cannot colour groups per triangle. This pass
+// colours the triangles itself instead: the mesh's own positions and
 // triangles, each triangle rotated so that its last corner (the provoking vertex, whose flat colour the triangle
 // takes) carries the triangle's group colour; a triangle whose corners all belong to other groups gets an extra copy
 // of a corner. The colours multiply what is already on screen, so the clay shading shows through.

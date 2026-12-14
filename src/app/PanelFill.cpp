@@ -18,7 +18,7 @@
 #include "core/LayerStack.h"
 #include "core/MaterialRecipe.h"
 #include "core/MeshMaps.h"
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/Texture.h"
 
 #include <IconsLucide.h>
@@ -57,7 +57,7 @@ void App::updateMeshMaps() {
     using Clock = std::chrono::steady_clock;
     const auto now = [] { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); };
     Mesh& m = doc_.mesh;
-    const uint32_t part = doc_.activeSubtoolInfo().id;
+    const uint32_t part = doc_.activePartInfo().id;
     // A finished job: its maps go in when the Part still has the same texture layout.
     if (meshMapJob_) {
         if (!meshMapJob_->done) return;
@@ -167,7 +167,7 @@ void App::drawFillLayerControls() {
     ImGui::Spacing();
     ImGui::TextDisabled("%s", tr("Fill Layers"));
     const float half = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
-    if (ImGui::Button(ICON_LC_PLUS " Fill Layer##fill", ImVec2(half, 0)))
+    if (ImGui::Button(tr(ICON_LC_PLUS " Fill Layer##fill"), ImVec2(half, 0)))
         run("fill_layer", {{"name", std::string("Fill")}, {"color", colorToHex(doc_.paintColor)}});
     ui::HelpText("New Fill Layer", nullptr,
                  "Add a Fill layer: a material over the whole Part through a mask you build from effects (Edge Wear, "
@@ -188,7 +188,8 @@ void App::drawFillLayerControls() {
     }
     ui::HelpText("Material Recipe", nullptr,
                  "Lay a ready-made stack of Fill layers on the Part: Worn Metal, Painted Edges, Dirt and Dust, Rusted "
-                 "Iron. They read the Part's Mesh Maps, so each model wears where it would. Undoable.",
+                 "Iron, Wax, Oil Stain. They read the Part's Mesh Maps, so each model wears where it would. Clear Glass, "
+                 "Water, Diamond and Frosted Glass set the Part's own look instead (Material > This Part). Undoable.",
                  kFillPath);
 
     // Mesh Maps.
@@ -249,13 +250,12 @@ void App::drawFillLayerControls() {
     auto materialSlider = [&](const char* id, const char* key, float value, const char* fmt, Channel c) {
         if (!(f.material.channels & channelBit(c))) return;
         ImGui::SetNextItemWidth(-1);
-        float v = value;
-        ImGui::SliderFloat(id, &v, 0.0f, 1.0f, fmt);
-        if (ImGui::IsItemDeactivatedAfterEdit()) run("fill_layer", withLayer({{"action", std::string("set")}, {key, double(v)}}));
+        float v = 0.0f;
+        if (ui::SliderOnRelease(id, value, 0.0f, 1.0f, fmt, &v)) run("fill_layer", withLayer({{"action", std::string("set")}, {key, double(v)}}));
     };
-    materialSlider("##fillrough", "roughness", f.material.roughness, "Roughness %.2f", Channel::Roughness);
-    materialSlider("##fillmetal", "metallic", f.material.metallic, "Metallic %.2f", Channel::Metallic);
-    materialSlider("##fillheight", "height", f.material.height, "Height %.2f", Channel::Height);
+    materialSlider("##fillrough", "roughness", f.material.roughness, tr("Roughness %.2f"), Channel::Roughness);
+    materialSlider("##fillmetal", "metallic", f.material.metallic, tr("Metallic %.2f"), Channel::Metallic);
+    materialSlider("##fillheight", "height", f.material.height, tr("Height %.2f"), Channel::Height);
 
     // Mask effects, top to bottom.
     ImGui::TextDisabled("%s", tr("Mask"));
@@ -284,32 +284,31 @@ void App::drawFillLayerControls() {
                 ImGui::EndCombo();
             }
         }
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - ImGui::GetFrameHeight());
+        ui::SameLineAt(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - ImGui::GetFrameHeight());
         if (ImGui::SmallButton(ICON_LC_X "##remove")) remove = int(k);
         auto slider = [&](const char* id, const char* key, float value, float lo, float hi, const char* fmt) {
             ImGui::SetNextItemWidth(-1);
-            float v = value;
-            ImGui::SliderFloat(id, &v, lo, hi, fmt);
-            if (ImGui::IsItemDeactivatedAfterEdit()) run("fill_layer", effectArgs({{key, double(v)}}));
+            float v = 0.0f;
+            if (ui::SliderOnRelease(id, value, lo, hi, fmt, &v)) run("fill_layer", effectArgs({{key, double(v)}}));
         };
         switch (e.kind) {
         case MaskEffectKind::Generator:
-            slider("##level", "level", e.level, 0.0f, 1.0f, "Level %.2f");
-            slider("##soft", "softness", e.softness, 0.0f, 1.0f, "Softness %.2f");
-            slider("##breakup", "breakup", e.breakup, 0.0f, 2.0f, "Break-up %.2f");
-            slider("##scale", "scale", e.scale, 0.002f, 0.3f, "Noise size %.3f");
+            slider("##level", "level", e.level, 0.0f, 1.0f, tr("Level %.2f"));
+            slider("##soft", "softness", e.softness, 0.0f, 1.0f, tr("Softness %.2f"));
+            slider("##breakup", "breakup", e.breakup, 0.0f, 2.0f, tr("Break-up %.2f"));
+            slider("##scale", "scale", e.scale, 0.002f, 0.3f, tr("Noise size %.3f"));
             break;
         case MaskEffectKind::Noise:
-            slider("##scale", "scale", e.scale, 0.002f, 0.3f, "Size %.3f");
-            slider("##contrast", "contrast", e.contrast, 0.0f, 4.0f, "Contrast %.2f");
+            slider("##scale", "scale", e.scale, 0.002f, 0.3f, tr("Size %.3f"));
+            slider("##contrast", "contrast", e.contrast, 0.0f, 4.0f, tr("Contrast %.2f"));
             break;
         case MaskEffectKind::Levels:
-            slider("##inlow", "in_low", e.inLow, 0.0f, 1.0f, "In low %.2f");
-            slider("##inhigh", "in_high", e.inHigh, 0.0f, 1.0f, "In high %.2f");
-            slider("##gamma", "gamma", e.gamma, 0.1f, 4.0f, "Gamma %.2f");
+            slider("##inlow", "in_low", e.inLow, 0.0f, 1.0f, tr("In low %.2f"));
+            slider("##inhigh", "in_high", e.inHigh, 0.0f, 1.0f, tr("In high %.2f"));
+            slider("##gamma", "gamma", e.gamma, 0.1f, 4.0f, tr("Gamma %.2f"));
             break;
-        case MaskEffectKind::Blur: slider("##radius", "radius", e.radius, 0.0f, 32.0f, "Radius %.0f px"); break;
-        case MaskEffectKind::Fill: slider("##value", "value", e.value, 0.0f, 1.0f, "Value %.2f"); break;
+        case MaskEffectKind::Blur: slider("##radius", "radius", e.radius, 0.0f, 32.0f, tr("Radius %.0f px")); break;
+        case MaskEffectKind::Fill: slider("##value", "value", e.value, 0.0f, 1.0f, tr("Value %.2f")); break;
         case MaskEffectKind::Paint: ImGui::TextDisabled("%s", tr("Paint on the model with this layer active (Alt erases)")); break;
         default: break;
         }
@@ -354,6 +353,28 @@ double App::fillTestValue(const std::string& name) const {
         double s = 0;
         for (size_t i = 3; i < px.size(); i += 4) s += px[i];
         return px.empty() ? 0.0 : s / double(px.size() / 4);
+    }
+    if (name == "layer_roughness_opacity") // the active layer's Roughness channel opacity, 0-1 (the channel chip's menu)
+        return tex ? layerChannelOpacity(*m.texture, m.texture->activeLayer, Channel::Roughness) : 0.0;
+    if (name == "fill_levels_gamma" || name == "fill_blur_radius" || name == "fill_generator_level") {
+        // The active Fill layer's first Levels / Blur / Generator effect value.
+        if (!tex || !isFillLayer(*m.texture, m.texture->activeLayer)) return 0.0;
+        const FillLayer& f = *m.texture->layers[size_t(m.texture->activeLayer)].fill;
+        const MaskEffectKind want = name == "fill_levels_gamma" ? MaskEffectKind::Levels
+                                    : name == "fill_blur_radius" ? MaskEffectKind::Blur : MaskEffectKind::Generator;
+        for (const MaskEffect& e : f.effects)
+            if (e.kind == want) return name == "fill_levels_gamma" ? e.gamma : name == "fill_blur_radius" ? e.radius : e.level;
+        return 0.0;
+    }
+    if (name == "fill_noise_scale" || name == "fill_noise_contrast" || name == "fill_fill_value" || name == "fill_roughness") {
+        // The active Fill layer's first Noise / Fill effect value, or its roughness (the sliders' stored values).
+        if (!tex || !isFillLayer(*m.texture, m.texture->activeLayer)) return 0.0;
+        const FillLayer& f = *m.texture->layers[size_t(m.texture->activeLayer)].fill;
+        if (name == "fill_roughness") return f.material.roughness;
+        const MaskEffectKind want = name == "fill_fill_value" ? MaskEffectKind::Fill : MaskEffectKind::Noise;
+        for (const MaskEffect& e : f.effects)
+            if (e.kind == want) return name == "fill_noise_scale" ? e.scale : name == "fill_noise_contrast" ? e.contrast : e.value;
+        return 0.0;
     }
     return std::numeric_limits<double>::quiet_NaN();
 }

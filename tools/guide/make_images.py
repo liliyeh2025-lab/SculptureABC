@@ -27,12 +27,13 @@ CROPS = {
     "palette-dropdown": ("palette-dropdown", (140, 0, 770, 295), 630),
     "palette-tray": ("palette-tray", (1280, 560, 1600, 960), 320),
     "draw-palette": ("draw-palette", (140, 0, 770, 600), 630),
-    "lightbox": ("lightbox", (90, 85, 1020, 230), 930),
+    "library": ("library", (90, 85, 1020, 230), 930),
     "brush-picker": ("brush-picker", (250, 82, 725, 414), 475),
     "stroke-picker": ("stroke-picker", (0, 190, 420, 450), 420),
     "alpha-picker": ("alpha-picker", (0, 295, 575, 668), 575),
     "material-picker": ("material-picker", (25, 320, 505, 545), 480),
-    "custom-matcaps": ("custom-matcaps", (436, 0, 980, 700), 544),
+    "custom-lit-spheres": ("custom-lit-spheres", (436, 0, 980, 700), 544),
+    "lit-sphere-folders": ("lit-sphere-folders", (622, 44, 976, 496), 354),
     "ctrl-help": ("ctrl-help", (1060, 500, 1600, 740), 540),
     "command-palette": ("command-palette", (355, 100, 960, 500), 605),
     "console": ("console", (0, 698, 1275, 866), MAX_WIDTH),
@@ -46,14 +47,15 @@ CROPS = {
     "generate-3d": ("generate-3d", (882, 102, 1198, 830), 316),
     "export": ("export", (1280, 40, 1600, 780), 320),
     "masking": ("masking", (300, 46, 1600, 800), 960),
-    "polypaint": ("polypaint", (230, 20, 1100, 800), 870),
+    "vertex-paint": ("vertex-paint", (230, 20, 1100, 800), 870),
     "layers": ("layers", (1280, 40, 1600, 560), 320),
     "paint-layers": ("paint-layers", (300, 46, 1600, 800), 960),
-    "subtools": ("subtools", (380, 46, 1600, 900), 960),
-    "polygroups": ("polygroups", (300, 100, 1600, 860), 960),
+    "parts": ("parts", (380, 46, 1600, 900), 960),
+    "face-groups": ("face-groups", (300, 100, 1600, 860), 960),
     "splats": ("splats", (300, 90, 1280, 865), 980),
     "user-guide": ("user-guide", (138, 108, 1180, 842), 1042),
     "extract": ("extract", (380, 140, 1000, 740), 620),
+    "booleans": ("booleans", (380, 46, 1600, 900), 960),
     "make-sculptable-panel": ("sculptable-panel", (1276, 500, 1600, 960), 324),
     "qremesh": ("qremesh", (0, 0, 1600, 960), MAX_WIDTH),
 }
@@ -61,14 +63,8 @@ CROPS = {
 # What's New feature pictures (tools/guide/whats_new_shots.sfui): name: (screenshot, crop with the 600:340 shape), saved
 # at exactly 600x340 (--whats-new).
 WHATS_NEW = {
-    "wn-new-look": ("wn-new-look", (0, 30, 1340, 789)),
-    "wn-wayland": ("wn-wayland", (0, 0, 600, 340)),
-    "wn-memberships": ("wn-memberships", (117, 90, 1483, 864)),
-    "wn-full-alpha": ("wn-full-alpha", (300, 290, 1020, 698)),
-    "wn-benchmark": ("wn-benchmark", (500, 190, 1100, 530)),
-    "wn-whats-new": ("wn-whats-new", (170, 120, 1430, 834)),
-    "wn-starter-meshes": ("wn-starter-meshes", (108, 145, 1212, 770)),
-    "wn-brush-settings": ("wn-brush-settings", (160, 145, 880, 553)),
+    "wn-stencil": ("wn-stencil", (220, 244, 1138, 764)),
+    "wn-stencil-overlay": ("wn-stencil-overlay", (220, 244, 1138, 764)),
 }
 WN_SIZE = (600, 340)
 
@@ -76,10 +72,11 @@ WN_SIZE = (600, 340)
 FEATURE_CROPS = {
     "bake": ("bake/high-and-baked-low", (0, 0, 1600, 960), MAX_WIDTH),
     "bake-mesh-maps": ("bake/bake-palette", (1280, 280, 1600, 720), 320),
-    "blender-menu": ("blender_bridge/menu", (130, 0, 1010, 580), 880),
+    "blender-menu": ("blender_bridge/menu", (130, 0, 1010, 610), 880),
     "capture-from-view": ("kelvinlet_capture/capture_window", (440, 140, 1200, 640), 760),
     "fill-layer-panel": ("fill_layers/fill-layer-panel", (1280, 60, 1600, 960), 320),
     "gizmo-pose": ("gizmo/posing-mid-drag", (110, 200, 1000, 860), 890),
+    "gizmo-all": ("gizmo_all/all-hover-scale-ball", (415, 305, 905, 650), 490),
     "pbr-viewport": ("pbr_viewport/pbr-photo-studio", (0, 0, 1600, 960), MAX_WIDTH),
     "pbr-environment": ("pbr_viewport/pbr-outdoor-background", (100, 85, 1215, 870), 960),
     "pbr-brush-material": ("pbr_channels/brush-material", (280, 20, 640, 960), 360),
@@ -169,7 +166,7 @@ def remesh(shots: pathlib.Path):
 
 
 def mirror_weld(shots: pathlib.Path):
-    """A head sculpted on one side, then after Mirror And Weld X."""
+    """A head sculpted on one side, then after Make Symmetric X."""
     box = (420, 150, 900, 850)
     before = Image.open(shots / "mirror-weld-before.png").convert("RGB").crop(box)
     after = Image.open(shots / "mirror-weld-after.png").convert("RGB").crop(box)
@@ -178,13 +175,13 @@ def mirror_weld(shots: pathlib.Path):
     img.paste(after, (before.width + 12, 0))
     d = ImageDraw.Draw(img)
     label(d, (before.width // 2, 24), "Sculpted on one side", 20, "mt")
-    label(d, (before.width + 12 + after.width // 2, 24), "After Mirror And Weld X", 20, "mt")
+    label(d, (before.width + 12 + after.width // 2, 24), "After Make Symmetric X", 20, "mt")
     return save(img, "mirror-weld", 900)
 
 
 def subdivision(shots: pathlib.Path):
     box = (250, 125, 1070, 890)
-    names = [("sdiv-1", "SDiv 1: 108 triangles"), ("sdiv-3", "SDiv 3: 1,728"), ("sdiv-6", "SDiv 6: 110,592")]
+    names = [("level-1", "Level 1: 108 triangles"), ("level-3", "Level 3: 1,728"), ("level-6", "Level 6: 110,592")]
     panels = [Image.open(shots / f"{n}.png").convert("RGB").crop(box) for n, _ in names]
     w, h = panels[0].size
     img = Image.new("RGB", (w * 3 + 24, h), (20, 20, 22))
@@ -222,7 +219,7 @@ def qremesh_guides(shots: pathlib.Path):
 
 
 def make_sculptable(shots: pathlib.Path):
-    box = (455, 240, 865, 770)
+    box = (455, 215, 865, 745)
     names = [("sculptable-capture", "Splat capture"), ("sculptable-review", "Review: landmarks and loops"),
              ("sculptable-result", "Sculptable quads")]
     panels = [Image.open(shots / f"{n}.png").convert("RGB").crop(box) for n, _ in names]
@@ -255,11 +252,11 @@ def shading(shots: pathlib.Path):
 # PNG Save Render wrote into the test's library. The canvas crop leaves out the shelves; full-width shots show menus.
 FIRST_SCULPT_CANVAS = (110, 160, 1210, 860)
 FIRST_SCULPT = {
-    "01-sphere": (0, 0, 1600, 960), "02-mask": FIRST_SCULPT_CANVAS, "02-walls": FIRST_SCULPT_CANVAS,
-    "03-colour": (0, 0, 1210, 860), "04-cap": FIRST_SCULPT_CANVAS, "05-dome": FIRST_SCULPT_CANVAS,
-    "06-divide": FIRST_SCULPT_CANVAS, "07-door": FIRST_SCULPT_CANVAS, "08-windows": FIRST_SCULPT_CANVAS,
-    "09-spots": FIRST_SCULPT_CANVAS, "10-spots": FIRST_SCULPT_CANVAS, "11-paint": FIRST_SCULPT_CANVAS,
-    "12-material": (0, 0, 1210, 860), "12-render": None,
+    "01-sphere": (0, 0, 1600, 960), "02-tufts": FIRST_SCULPT_CANVAS, "03-face": FIRST_SCULPT_CANVAS,
+    "04-beak": FIRST_SCULPT_CANVAS, "05-divide": FIRST_SCULPT_CANVAS, "06-eyes": FIRST_SCULPT_CANVAS,
+    "07-brows": FIRST_SCULPT_CANVAS, "08-fill": FIRST_SCULPT_CANVAS, "09-face": FIRST_SCULPT_CANVAS,
+    "10-eyes": FIRST_SCULPT_CANVAS, "11-beak": FIRST_SCULPT_CANVAS, "12-material": (0, 0, 1210, 860),
+    "12-render": None,
 }
 
 
@@ -272,14 +269,55 @@ def first_sculpt(shots: pathlib.Path) -> list:
             renders = sorted((shots / "library").rglob("Render *.png"))
             if not renders:
                 raise SystemExit(f"no Save Render output under {shots}/library")
-            img = Image.open(renders[-1]).convert("RGB")
-            w, h = img.size  # the canvas's shape: trim to the model's middle
-            img = img.crop((w * 23 // 100, h * 12 // 100, w * 77 // 100, h * 88 // 100))
+            render = Image.open(renders[-1]).convert("RGB")  # Save Render: twice the canvas size
+            w, h = render.size
+            img = render.crop((w * 27 // 100, h * 10 // 100, w * 73 // 100, h * 90 // 100))
         else:
             img = Image.open(shots / f"{name}.png").convert("RGB").crop(box)
         width = 960 if box is None or box[2] - box[0] > 1100 else 720
         made.append(save(img, f"first-sculpt/{name}", width))
     return made
+
+
+# The lessons (learn-1-*.md, learn-2-*.md; tests/ui/learn_*.sfui): name -> crop in the 1600x960 window. The canvas crop
+# leaves out the shelves; "full" shots keep the shelves and menus.
+LEARN_CANVAS = (240, 128, 1085, 860)  # the viewport only: no timeline, shelves or tiles cut through
+LEARN_FULL = (0, 0, 1600, 960)
+LEARN = {
+    1: {"01-start": LEARN_FULL, "02-size": (150, 250, 1000, 700), "03-build": LEARN_CANVAS, "04-dig": LEARN_CANVAS,
+        "05-smooth": LEARN_CANVAS, "06-turned": LEARN_CANVAS, "07-mirror": LEARN_CANVAS, "08-undo": LEARN_CANVAS},
+    2: {"01-pulled": LEARN_CANVAS, "02-wire": LEARN_CANVAS, "03-remeshed": LEARN_CANVAS, "04-dynamic": LEARN_CANVAS,
+        "05-shaded": LEARN_CANVAS},
+}
+
+
+def learn(lesson: int, shots: pathlib.Path) -> list:
+    (OUT / f"learn-{lesson}").mkdir(parents=True, exist_ok=True)
+    made = []
+    for name, box in LEARN[lesson].items():
+        img = Image.open(shots / f"{name}.png").convert("RGB").crop(box)
+        made.append(save(img, f"learn-{lesson}/{name}", 960 if box == LEARN_FULL else 845))
+    return made
+
+
+# The quick tour (quick-tour.md, src/app/QuickTour.cpp; tests/ui/quick_tour.sfui): name -> crop in the 1600x960
+# window, each the whole model with the panel "Show me" opened, at the slide's shape (1170x674).
+def _crop(x0, y0):
+    return (x0, y0, x0 + 1170, y0 + 674)
+
+
+QUICK_TOUR = {
+    "01-where": _crop(0, 40), "02-voxel": _crop(430, 140), "03-dynamic": _crop(250, 40),
+    "05-levels": _crop(430, 140), "06-masking": _crop(430, 140), "07-cut": _crop(430, 140),
+    "08-library": _crop(90, 40), "09-bake": _crop(430, 140), "10-parts": _crop(430, 140), "11-pose": _crop(0, 40),
+    "12-render": _crop(370, 40),
+}
+
+
+def quick_tour(shots: pathlib.Path) -> list:
+    (OUT / "quick-tour").mkdir(parents=True, exist_ok=True)
+    return [save(Image.open(shots / f"{name}.png").convert("RGB").crop(box), f"quick-tour/{name}", 1100)
+            for name, box in QUICK_TOUR.items()]
 
 
 def main() -> int:
@@ -290,11 +328,30 @@ def main() -> int:
     ap.add_argument("--only", action="append", help="make only this image (repeatable), e.g. --only qremesh-guides")
     ap.add_argument("--first-sculpt", action="store_true",
                     help="the shots are tests/ui/first_sculpt.sfui's: make images/first-sculpt/*.jpg")
+    ap.add_argument("--learn", type=int, choices=sorted(LEARN),
+                    help="the shots are tests/ui/learn_*.sfui's: make images/learn-N/*.jpg for lesson N")
+    ap.add_argument("--coming", action="store_true",
+                    help="the shots are tests/ui/learn_coming_from.sfui's: make images/learn/coming-classic.jpg")
+    ap.add_argument("--quick-tour", action="store_true",
+                    help="the shots are tests/ui/quick_tour.sfui's: make images/quick-tour/*.jpg")
     ap.add_argument("--whats-new", action="store_true", help="make only the What's New pictures (whats_new_shots.sfui)")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.first_sculpt:
         for p in first_sculpt(args.shots):
+            print(f"{p.relative_to(ROOT)}  {p.stat().st_size // 1024} KB")
+        return 0
+    if args.coming:
+        (OUT / "learn").mkdir(parents=True, exist_ok=True)
+        p = save(Image.open(args.shots / "coming-classic.png").convert("RGB"), "learn/coming-classic", 960)
+        print(f"{p.relative_to(ROOT)}  {p.stat().st_size // 1024} KB")
+        return 0
+    if args.learn:
+        for p in learn(args.learn, args.shots):
+            print(f"{p.relative_to(ROOT)}  {p.stat().st_size // 1024} KB")
+        return 0
+    if args.quick_tour:
+        for p in quick_tour(args.shots):
             print(f"{p.relative_to(ROOT)}  {p.stat().st_size // 1024} KB")
         return 0
     if args.whats_new:

@@ -9,10 +9,10 @@
 // them (eight on a sphere-like shape, a handful more per feature) and edge loops run unbroken along the form.
 //
 //  1. Proxy surface (QRemesh2Proxy.cpp): the piece decimated and remeshed to about three triangle edges per quad
-//     edge, feature lines kept. Sizes: the target count, Adaptive Size (curvature) and polypaint density set a
+//     edge, feature lines kept. Sizes: the target count, Size Variation (curvature) and vertex paint density set a
 //     wanted quad size per vertex; the proxy is refined where quads will be small.
-//  2. Features as hard constraints: open edges (and the symmetry cut), polygroup borders (Keep Groups), hard edges
-//     (Detect Edges, chains shorter than a quad dropped), QRemesh Guides snapped onto the proxy as edge chains.
+//  2. Features as hard constraints: open edges (and the symmetry cut), face group borders (Follow Face Groups), hard edges
+//     (Keep Hard Edges, chains shorter than a quad dropped), QRemesh Guides snapped onto the proxy as edge chains.
 //  3. Cross field (QRemesh2Field.cpp) following smoothed principal curvature directions and the features.
 //  4. Integer-grid map (QRemesh2Param.cpp): its integer lattice lines are the edge loops, feature lines and guides
 //     lie exactly on lattice lines (so a guide is an exact edge loop) and singularities on lattice points.
@@ -28,8 +28,10 @@
 #include "core/QRemesh2.h"
 
 #include "core/Parallel.h"
+#include "core/ThreadPool.h"
 
 #include <algorithm>
+#include <functional>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -44,6 +46,48 @@ using namespace qr2;
 using glm::ivec2;
 
 namespace {
+
+// Above these the sharp-tip search calls the surface grainy and looks for no tips (a full body has 20 tips, a spiky
+// creature some dozens; a grainy 2.4M-triangle sculpt gave 30k "tips", gh#226).
+constexpr size_t kMaxTips = 128, kMaxSharpTipVertices = 8192;
+
+// Points bucketed in cubes of `cell`: near(p) lists (ascending) the points in the 27 cubes round p, which holds every
+// point closer than `cell` (callers test the distance themselves). The sharp-tip search uses it: by brute force it was
+// points x points, which on a grainy sculpt (thousands of "tips", gh#226) ran for many minutes.
+struct PointHash {
+    float cell = 1.0f;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+    static uint64_t key(int x, int y, int z) {
+        return (uint64_t(uint32_t(x) & 0x1fffffu) << 42) | (uint64_t(uint32_t(y) & 0x1fffffu) << 21) |
+               uint64_t(uint32_t(z) & 0x1fffffu);
+    }
+    glm::ivec3 at(const vec3& p) const { return glm::ivec3(glm::floor(p / cell)); }
+    PointHash(const std::vector<vec3>& pts, float c) : cell(std::max(c, 1e-20f)) {
+        for (uint32_t i = 0; i < pts.size(); ++i) {
+            const glm::ivec3 g = at(pts[i]);
+            cells[key(g.x, g.y, g.z)].push_back(i);
+        }
+    }
+    void near(const vec3& p, std::vector<uint32_t>& out) const {
+        out.clear();
+        const glm::ivec3 g = at(p);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const auto it = cells.find(key(g.x + dx, g.y + dy, g.z + dz));
+                    if (it != cells.end()) out.insert(out.end(), it->second.begin(), it->second.end());
+                }
+        std::sort(out.begin(), out.end());
+    }
+    bool any(const vec3& p) const {
+        const glm::ivec3 g = at(p);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dz = -1; dz <= 1; ++dz)
+                    if (cells.count(key(g.x + dx, g.y + dy, g.z + dz))) return true;
+        return false;
+    }
+};
 
 struct UF {
     std::vector<uint32_t> parent;
@@ -269,7 +313,7 @@ void applyGuides(Proxy& p, const std::vector<QRemeshGuide>& guides, float streng
         }
         if (ok) p.P[v] = moveTo[v];
     }
-    // Soft pull around the curves: Curves Strength 0 = only the loop itself, 1 = about six quads to each side.
+    // Soft pull around the curves: Guide Strength 0 = only the loop itself, 1 = about six quads to each side.
     if (segA.empty()) return;
     SegmentBVH all;
     all.build(segA, segB);
@@ -525,6 +569,9 @@ Poly extractLattice(const Proxy& p, const Frames& fr, const GridMap& map, float 
                     u = v;
                     if (face.size() > 64) break;
                 }
+                // A walk that ends on a half-edge of the piece before it (not back at its own start) is the leftover of an outside walk
+                // cut at 64: not a face, its closing edge would be made up
+                if (face.size() <= 64 && !(u == u0 && k == k0)) continue; // (a leftover of an outside walk longer than 64: its closing edge would be made up, as a triangle from chin to neck on the starter head)
                 std::unordered_map<uint64_t, int> seen;
                 for (size_t a = 0; a < face.size(); ++a) {
                     const uint64_t key = edgeKey(face[a], face[(a + 1) % face.size()]);
@@ -1147,11 +1194,23 @@ bool remeshPieceV2(const WorkMesh& piece, int axis, double wantQuads, const QRem
             out.why = "closed guide loop";
             return false;
         }
-    const float densities[2] = {2.5f, 3.2f};
-    for (float d : densities) {
+    // Proxy density (proxy edges per quad edge). Smooth forms come out as well at 2 as at 2.5 (14 organic benchmark
+    // cases, geometric means: Hausdorff, poles, angles and edge spread equal or better, mean distance +1%) in 0.65x
+    // the time; hard edges need 2.5 to keep their corners regular (a cube: 35 poles at 2), so a piece with one that
+    // survives at the proxy's scale, with guides or with Follow Face Groups borders (feature lines too), uses 2.5, and so does
+    // a strong Size Variation (above the default 0.5 the coarser proxy evens the sizes out). 3.2: the retry when the
+    // result isn't manifold.
+    const float densities[3] = {2.0f, 2.5f, 3.2f};
+    const bool groupBorders =
+        opt.keepGroups && std::adjacent_find(piece.group.begin(), piece.group.end(), std::not_equal_to<>()) != piece.group.end();
+    const bool dense = !guides.empty() || groupBorders || opt.adaptive > 0.5f;
+    for (int i = dense ? 1 : 0; i < 3; ++i) {
+        const float d = densities[i];
         out = FieldPieceResult{};
         const bool ok = remeshPieceOnce(piece, axis, wantQuads, opt, diag, guides, report, out, cancelled, d);
         if (cancelled) return false;
+        if (!ok && out.why == "hard edges") continue;
+        if (!ok && out.why == "proxy overgrown") return false; // (finer densities only grow it more: the legacy method)
         if (ok && quadsManifold(out.mesh.P.size(), out.mesh.quads, out.mesh.tris)) return true;
         if (ok) out.why = "not manifold";
     }
@@ -1171,14 +1230,21 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     };
     cancelled = false;
+    float at = 0.0f; // the last fraction reported: the long phases between steps ask again at it
     auto step = [&](float f) {
+        at = f;
         if (report && !report(f)) {
             cancelled = true;
             return false;
         }
         return true;
     };
-    const std::function<bool()> isCancelled = [&] { return cancelled; };
+    // The solvers' (and the long loops') Cancel check: it asks the caller, so Cancel lands within one solver
+    // iteration (gh#226: it only read this flag, which nothing set between steps, so Cancel waited for the phase).
+    const std::function<bool()> isCancelled = [&] {
+        if (!cancelled && report && !report(at)) cancelled = true;
+        return cancelled;
+    };
     if (piece.T.empty()) {
         out.why = "empty";
         return false;
@@ -1198,13 +1264,16 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
 
     // Source structures: the surface, its feature lines.
     TriangleBVH surface;
-    surface.build(piece.P, piece.T);
+    if (!surface.build(piece.P, piece.T, [&] { return !isCancelled(); })) return false; // (half a second at 5M: Cancel lands inside)
     mark("surface bvh");
+    if (isCancelled()) return false;
     const float sharpCos = opt.detectEdges ? std::cos(glm::radians(60.0f)) : 2.0f;
     std::vector<vec3> segA, segB;
     std::unordered_set<uint64_t> sharp;
+    bool hardChains = false;
     {
         const std::vector<SrcEdge> edges = meshEdges(piece.P, piece.T);
+        if (isCancelled()) return false;
         std::vector<vec3> fn(piece.T.size());
         parallelFor(piece.T.size(), [&](size_t b, size_t e) {
             for (size_t t = b; t < e; ++t) {
@@ -1212,6 +1281,7 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
                 fn[t] = safeNormalize(glm::cross(piece.P[tri.y] - piece.P[tri.x], piece.P[tri.z] - piece.P[tri.x]));
             }
         });
+        if (isCancelled()) return false;
         std::vector<uint32_t> sharpEdges;
         for (uint32_t i = 0; i < edges.size(); ++i) {
             const SrcEdge& e = edges[i];
@@ -1234,13 +1304,47 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
             for (uint32_t i : sharpEdges) uf.unite(id[edges[i].a], id[edges[i].b]);
             std::vector<double> len(verts.size(), 0.0);
             for (uint32_t i : sharpEdges) len[uf.find(id[edges[i].a])] += double(glm::length(piece.P[edges[i].a] - piece.P[edges[i].b]));
+            // A chain that will pass the proxy's test below (long, sharp on average): this piece has hard edges.
+            std::vector<double> bend(verts.size(), 0.0);
+            for (uint32_t i : sharpEdges)
+                bend[uf.find(id[edges[i].a])] += double(glm::length(piece.P[edges[i].a] - piece.P[edges[i].b])) *
+                                                 std::acos(std::clamp(double(glm::dot(fn[edges[i].t0], fn[edges[i].t1])), -1.0, 1.0));
+            // A hard edge is a line: its vertices have two sharp edges each, three or more only at corners. Grain
+            // (pores, scan noise) makes sharp edges everywhere, which join into a net with branches all over
+            // (gh#226: 1.4M "hard edges" on a grainy 2.4M sculpt, a proxy of 690k singularities and a grid map that
+            // never ended).
+            std::vector<uint32_t> sharpDegree(verts.size(), 0);
+            for (uint32_t i : sharpEdges)
+                ++sharpDegree[id[edges[i].a]], ++sharpDegree[id[edges[i].b]];
+            std::vector<uint32_t> branches(verts.size(), 0), members(verts.size(), 0);
+            for (size_t v = 0; v < verts.size(); ++v) {
+                ++members[uf.find(uint32_t(v))];
+                if (sharpDegree[v] >= 3) ++branches[uf.find(uint32_t(v))];
+            }
+            auto net = [&](uint32_t r) { return branches[r] > 8 && branches[r] * 10 > members[r]; };
+            for (size_t r = 0; r < verts.size(); ++r)
+                if (len[r] >= 3.0 * double(h0) && bend[r] >= glm::radians(55.0) * len[r] && !net(uint32_t(r)))
+                    hardChains = true;
+            size_t netEdges = 0;
             for (uint32_t i : sharpEdges) {
+                if (net(uf.find(id[edges[i].a]))) {
+                    ++netEdges;
+                    continue;
+                }
                 if (len[uf.find(id[edges[i].a])] < 1.5 * double(h0)) continue;
                 sharp.insert(edgeKey(edges[i].a, edges[i].b));
                 segA.push_back(piece.P[edges[i].a]), segB.push_back(piece.P[edges[i].b]);
             }
+            if (timing && netEdges)
+                std::fprintf(stderr, "  v2 %zu sharp edges in nets (grain), not hard edges\n", netEdges);
         }
     }
+    const bool organicTry = density < 2.5f && !std::getenv("SF_QR2_DENSITY");
+    if (organicTry && hardChains) {
+        out.why = "hard edges"; // (remeshPieceV2 starts again at the hard-edge density)
+        return false;
+    }
+    if (isCancelled()) return false;
     SegmentBVH features;
     if (!segA.empty()) features.build(segA, segB);
     mark("features");
@@ -1253,6 +1357,7 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
     ps.features = features.empty() ? nullptr : &features;
     ps.sharp = std::move(sharp);
     ps.keepGroups = opt.keepGroups;
+    ps.cancelled = isCancelled;
     // About three proxy edges per quad edge, at most ~400k proxy triangles.
     const float minEdge = float(std::sqrt(area / (0.433 * 400000.0)));
     const float L0 = std::max(h0 / tune("SF_QR2_DENSITY", density), minEdge);
@@ -1262,6 +1367,7 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
     if (double(piece.T.size()) > 8.0 * proxyTris && piece.T.size() > 300000) {
         std::unordered_set<uint64_t> sharpPre;
         pre = preDecimate(ps, L0, sharpPre);
+        if (isCancelled()) return false;
         ps.mesh = &pre;
         ps.sharp = std::move(sharpPre);
         mark("parallel pre-decimate");
@@ -1272,9 +1378,130 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
     mark("decimate");
     if (!step(0.25f)) return false;
     pb.remesh(L0, {}, 2);
+    if (isCancelled()) return false;
     mark("remesh");
     std::vector<uint32_t> vmap;
     Proxy proxy = pb.result(&vmap);
+    // The refinements below (sharp tips, Size Variation) may make the proxy at most kGrowth times this even one's
+    // triangles. Long thin horns pulled with Move are sharp along their whole length, so each tip pass refined all of
+    // them: a 20k-triangle sculpt's proxy went 49k -> 65k -> 209k -> 266k triangles and its grid map solve took two
+    // minutes at ~65% (a member, 0.14.5). Capping the refinement there cut the horns' tips off (40% of the model's
+    // size); the legacy method keeps them (7-8%) in 4-6 s, so such a piece goes to it ("proxy overgrown"), as
+    // pieces Quad Remesh 2 can't do well already do. kGrowth 3: the thin and medium horns grow 4.3x and 3.5x,
+    // milder horns 1.4x, the head, sphere and a dense sculpt at most 1x (11-29).
+    const size_t evenTris = proxy.T.size();
+    const double kGrowth = tune("SF_QR2_GROWCAP", 3.0f);
+    auto overGrown = [&](const char* what) {
+        const size_t now = pb.result().T.size();
+        if (timing) std::fprintf(stderr, "  v2 %s pass: proxy %zu triangles, %.2fx the even one\n", what, now, double(now) / double(evenTris));
+        if (double(now) <= kGrowth * double(evenTris)) return false;
+        out.why = "proxy overgrown";
+        return true;
+    };
+    // Sharp tips (Oslen's horn): a point finer than the proxy carries a whole cap's angle defect on a few vertices, and
+    // the field would put one singularity of index 2/4 or more there, which no quad vertex can be: the grid map then
+    // folds across the whole part. A tip is a cluster of vertices with more than 60 degrees of defect each and 270 in
+    // all within 3 edges (a cube's corner has 90); its proxy gets finer edges (and the cross field a second look). Found
+    // on the first proxy only; later proxies look for them near the same places (the centre drifts as the tip refines).
+    std::vector<vec3> tips, tipCenters, tipAnchors, tipApex;
+    const double tipLimit = glm::radians(double(tune("SF_QR2_TIP", 60.0f))), tipDefect = glm::radians(double(tune("SF_QR2_TIPSUM", 270.0f)));
+    const float tipRel = std::max(tune("SF_QR2_TIPREL", 0.25f), minEdge / L0);
+    auto findTips = [&](const Proxy& px) {
+        tips.clear(), tipCenters.clear();
+        std::vector<double> defect(px.P.size(), 6.283185307179586);
+        std::vector<uint8_t> open(px.P.size(), 0);
+        for (uint32_t t = 0; t < px.T.size(); ++t)
+            for (int k = 0; k < 3; ++k) {
+                const vec3 a = px.P[px.T[t][k]], b = px.P[px.T[t][(k + 1) % 3]], c = px.P[px.T[t][(k + 2) % 3]];
+                defect[px.T[t][k]] -= std::acos(std::clamp(double(glm::dot(safeNormalize(b - a), safeNormalize(c - a))), -1.0, 1.0));
+                if (px.opp[3 * t + k] == kNone) open[px.T[t][k]] = open[px.T[t][(k + 1) % 3]] = 1;
+            }
+        const float anchorR = 3.0f * L0 + 2.0f * h0;
+        const PointHash anchors(tipAnchors, anchorR);
+        std::vector<uint32_t> nearby;
+        auto nearAnchor = [&](const vec3& x) {
+            if (tipAnchors.empty()) return true;
+            if (!anchors.any(x)) return false;
+            anchors.near(x, nearby);
+            for (uint32_t a : nearby)
+                if (glm::length(x - tipAnchors[a]) < anchorR) return true;
+            return false;
+        };
+        std::vector<uint32_t> sharp;
+        for (uint32_t v = 0; v < px.P.size(); ++v)
+            if (!open[v] && defect[v] > tipLimit && nearAnchor(px.P[v])) sharp.push_back(v);
+        // A grainy surface (pores, scan noise: gh#226) has sharp vertices everywhere at the proxy's scale, not tips:
+        // refining round thousands of them only multiplies the proxy. A real tip has a few sharp vertices.
+        if (sharp.size() > kMaxSharpTipVertices) {
+            if (timing) std::fprintf(stderr, "  v2 %zu sharp vertices: a grainy surface, not tips\n", sharp.size());
+            return false;
+        }
+        // Sharp vertices closer than 2 edges are one tip; its centre is the defect-weighted mean of the vertices around it.
+        std::vector<vec3> sharpP(sharp.size());
+        for (size_t i = 0; i < sharp.size(); ++i)
+            sharpP[i] = px.P[sharp[i]];
+        const PointHash sharpHash(sharpP, 2.0f * L0), vertexHash(px.P, 3.0f * L0);
+        std::vector<int> cl(sharp.size(), -1);
+        size_t clusters = 0;
+        for (size_t i = 0; i < sharp.size(); ++i) {
+            if (cl[i] >= 0) continue;
+            cl[i] = int(i);
+            vec3 seed(0.0f);
+            int n = 0;
+            sharpHash.near(sharpP[i], nearby); // (ascending, as the brute-force walk over j went)
+            for (uint32_t j : nearby) {
+                if (j < i || (j > i && (cl[j] >= 0 || glm::length(sharpP[j] - sharpP[i]) >= 2.0f * L0))) continue;
+                cl[j] = int(i), seed += sharpP[j], ++n;
+            }
+            seed /= float(n);
+            glm::dvec3 s(0.0);
+            double sum = 0.0;
+            vertexHash.near(seed, nearby);
+            for (uint32_t v : nearby)
+                if (!open[v] && defect[v] > 0.0 && glm::length(px.P[v] - seed) <= 3.0f * L0) s += defect[v] * glm::dvec3(px.P[v]), sum += defect[v];
+            if (sum < tipDefect) continue;
+            if (++clusters > kMaxTips) {
+                if (timing)
+                    std::fprintf(stderr, "  v2 more than %zu sharp tips: a grainy surface, not tips\n", kMaxTips);
+                tips.clear(), tipCenters.clear();
+                if (tipAnchors.empty()) tipApex.clear();
+                return false;
+            }
+            uint32_t apex = sharp[i];
+            for (size_t j = i; j < sharp.size(); ++j)
+                if (cl[j] == int(i)) {
+                    tips.push_back(px.P[sharp[j]]);
+                    if (defect[sharp[j]] > defect[apex]) apex = sharp[j];
+                }
+            if (tipAnchors.empty()) tipApex.push_back(px.P[apex]);
+            tipCenters.push_back(vec3(s / sum));
+            if (timing) std::fprintf(stderr, "  v2 sharp tip: %d vertices, %.0f degrees of defect\n", n, glm::degrees(sum));
+        }
+        if (tipAnchors.empty()) tipAnchors = tipCenters;
+        return !tips.empty();
+    };
+    auto tipRelB = [&](const Proxy& px, const std::vector<uint32_t>& vm, std::vector<float>& relB) {
+        const float R = 2.0f * L0;
+        const PointHash near(tips, R);
+        std::vector<uint32_t> found;
+        for (size_t v = 0; v < vm.size(); ++v) {
+            if (!near.any(px.P[v])) continue;
+            near.near(px.P[v], found);
+            for (uint32_t i : found)
+                if (glm::length(px.P[v] - tips[i]) < R) relB[vm[v]] = std::min(relB[vm[v]], tipRel);
+        }
+    };
+    if (findTips(proxy))
+        for (int it = 0; it < 2 && !tips.empty(); ++it) {
+            std::vector<float> relB(pb.vertexCount(), 1.0f);
+            tipRelB(proxy, vmap, relB);
+            pb.remesh(L0, relB, 2);
+            if (isCancelled()) return false;
+            if (overGrown("tip")) return false;
+            vmap.clear();
+            proxy = pb.result(&vmap);
+            findTips(proxy);
+        }
     // Hard edges checked at the proxy's scale: a chain whose faces meet at less than ~40 degrees there (on average),
     // or shorter than two quads, is sculpt detail (a scan's crease), not a hard edge, and stops being a feature.
     auto demoteSoftEdges = [&](Proxy& px) {
@@ -1318,6 +1545,11 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
         const size_t d = demoteSoftEdges(proxy);
         if (timing && d) std::fprintf(stderr, "  v2 %zu soft hard-edge corners demoted\n", d);
     }
+    if (organicTry && std::find(proxy.sharp.begin(), proxy.sharp.end(), uint8_t(1)) != proxy.sharp.end()) {
+        out.why = "hard edges"; // (remeshPieceV2 starts again at the hard-edge density)
+        if (timing) std::fprintf(stderr, "  v2 hard edges at density %.2f: again at 2.5\n", double(density));
+        return false;
+    }
     Frames frames;
     frames.build(proxy);
     proxy.size.assign(proxy.P.size(), h0);
@@ -1325,7 +1557,7 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
     mark("curvature");
     if (!step(0.35f)) return false;
 
-    // Sizes: Adaptive Size (curvature) and polypaint, relative; then normalised to the target.
+    // Sizes: Size Variation (curvature) and vertex paint, relative; then normalised to the target.
     const bool adaptive = opt.adaptive > 0.01f || !piece.color.empty();
     std::vector<float> rel(proxy.P.size(), 1.0f);
     auto vertexAverage = [&](const std::vector<float>& perTri) {
@@ -1360,8 +1592,8 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
                 relPaint[v] = std::pow(2.0f, blue - red);
             }
         }
-        // The size the cross field turns with (QRemesh2Field.cpp): the polypaint density, which asks for real changes
-        // of density (pole pairs where it changes). Adaptive Size only stretches the map (a noisy sculpt's curvature
+        // The size the cross field turns with (QRemesh2Field.cpp): the vertex paint density, which asks for real changes
+        // of density (pole pairs where it changes). Size Variation only stretches the map (a noisy sculpt's curvature
         // would otherwise ask for many pole pairs).
         if (!piece.color.empty()) proxy.fieldSize = relPaint;
         else proxy.fieldSize.clear();
@@ -1370,15 +1602,22 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
         VertexFaces vf;
         vf.build(proxy.P.size(), proxy.T);
         auto smoothLog = [&](std::vector<float>& x, int rounds) {
+            std::vector<double> lx(x.size());
             for (int it = 0; it < rounds; ++it) {
+                // Each vertex's log once per round (not once per corner that sees it), then the averages in parallel.
+                poolFor(x.size(), [&](size_t b, size_t e) {
+                    for (size_t v = b; v < e; ++v) lx[v] = std::log(double(x[v]));
+                });
                 std::vector<float> lr(x.size());
-                for (size_t v = 0; v < x.size(); ++v) {
-                    double s = 0.0;
-                    int c = 0;
-                    for (uint32_t k = vf.off[v]; k < vf.off[v + 1]; ++k)
-                        for (int j = 0; j < 3; ++j) s += std::log(double(x[proxy.T[vf.tri[k]][j]])), ++c;
-                    lr[v] = c ? float(std::exp(s / double(c))) : x[v];
-                }
+                poolFor(x.size(), [&](size_t b, size_t e) {
+                    for (size_t v = b; v < e; ++v) {
+                        double s = 0.0;
+                        int c = 0;
+                        for (uint32_t k = vf.off[v]; k < vf.off[v + 1]; ++k)
+                            for (int j = 0; j < 3; ++j) s += lx[proxy.T[vf.tri[k]][j]], ++c;
+                        lr[v] = c ? float(std::exp(s / double(c))) : x[v];
+                    }
+                });
                 x.swap(lr);
             }
         };
@@ -1390,7 +1629,10 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
         // Refine the proxy where quads will be small.
         std::vector<float> relB(pb.vertexCount(), 1.0f);
         for (size_t v = 0; v < vmap.size(); ++v) relB[vmap[v]] = std::max(rel[v], minEdge / L0);
+        if (!tips.empty()) tipRelB(proxy, vmap, relB);
         pb.remesh(L0, relB, 2);
+        if (isCancelled()) return false;
+        if (overGrown("adaptive")) return false;
         vmap.clear();
         proxy = pb.result(&vmap);
         demoteSoftEdges(proxy);
@@ -1455,12 +1697,114 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
             smooth.P.swap(next);
         }
         sframes.build(smooth);
+        // A symmetry cut is an open boundary, and the field tends to put its singularities
+        // right next to it. There the lattice degenerates: the extraction repaired 5-6% of
+        // its cells and each repair left a valence-3/5 vertex on the seam (a sphere went
+        // from 8 poles to 140 at 5k quads with X symmetry). Keeping the field tangent to
+        // the seam for kSymmetryBand quads inward moves the singularities out of the
+        // boundary layer. Five quads keeps a sphere at 12/20 poles (5k/10k), from 140/88,
+        // and the starter head at 68/94 against 53/62 without symmetry; wider (8-10) is
+        // cleaner on a sphere but pushes the head's poles up, so it stays at five.
+        // Scoped to the symmetry cut: every other feature line already carries the
+        // direction it must keep.
+        if (axis >= 0) {
+            // A fixed number of quads would shrink with density relative to the half's radius, so the
+            // band grows as sqrt(quads): 5 quads at a 5k target, 7 at 10k, 10 at 20k. The floor keeps
+            // the head's seam at its plain-run quality; the cap keeps the band from covering the half.
+            const float kSymmetryBand = tune("SF_QR2_SEAMBAND",
+                std::clamp(5.0f * std::sqrt(float(wantQuads) / 2500.0f), 5.0f, 12.0f));
+            auto onPlane = [&](uint32_t v) { return std::abs(smooth.P[v][axis]) < 0.05f * h0; };
+            std::vector<std::pair<uint32_t, uint32_t>> seamEdges;
+            for (uint32_t c = 0; c < smooth.opp.size(); ++c) {
+                if (smooth.opp[c] != kNone) continue;
+                const uint32_t t = c / 3, a = smooth.T[t][c % 3], b = smooth.T[t][(c % 3 + 1) % 3];
+                if (onPlane(a) && onPlane(b)) seamEdges.push_back({a, b});
+            }
+            if (!seamEdges.empty()) {
+                fs.fixedAngle.assign(smooth.T.size(), std::numeric_limits<float>::quiet_NaN());
+                for (uint32_t t = 0; t < smooth.T.size(); ++t) {
+                    // A guide on this triangle is the user's direction: leave it alone.
+                    if (t < fs.guideAngle.size() && !std::isnan(fs.guideAngle[t]) && fs.guideWeight[t] > 0.0f) continue;
+                    const glm::uvec3 tri = smooth.T[t];
+                    const vec3 c = (smooth.P[tri.x] + smooth.P[tri.y] + smooth.P[tri.z]) / 3.0f;
+                    if (std::abs(c[axis]) > kSymmetryBand * h0) continue;
+                    float bestD = 1e30f;
+                    vec3 bestDir(0.0f);
+                    for (auto [a, b] : seamEdges) {
+                        const vec3 e = smooth.P[b] - smooth.P[a];
+                        const float ee = glm::dot(e, e);
+                        const float u = ee > 0.0f ? glm::clamp(glm::dot(c - smooth.P[a], e) / ee, 0.0f, 1.0f) : 0.0f;
+                        const vec3 q = smooth.P[a] + e * u;
+                        const float d = glm::dot(c - q, c - q);
+                        if (d < bestD) bestD = d, bestDir = e;
+                    }
+                    const vec3 n = sframes.n[t];
+                    vec3 dir = bestDir - n * glm::dot(n, bestDir);
+                    if (glm::dot(dir, dir) > 1e-20f) {
+                        dir = glm::normalize(dir);
+                        fs.fixedAngle[t] = std::atan2(glm::dot(dir, sframes.e2[t]), glm::dot(dir, sframes.e1[t]));
+                    }
+                }
+            }
+        }
         const Curvature scurv = computeCurvature(smooth, sframes, tune("SF_QR2_SCURV", 0.5f) * curvRadius);
         if (!solveCrossField(smooth, sframes, scurv, fs, field, isCancelled)) return false;
+        // Sharp tips where the field put a singularity of index 2/4 or more (one no quad vertex can be): the field points
+        // at the tip from about five quads around instead (quads converge on it like a pencil's), solved again. Tips the
+        // field handles (a full body's fingertips) stay as they are.
+        if (!tipAnchors.empty() && findTips(proxy)) {
+            std::vector<vec3> bad, high;
+            for (uint32_t v = 0; v < field.vertexIndex.size(); ++v)
+                if (field.vertexIndex[v] >= 2) high.push_back(proxy.P[v]);
+            const float badR = 3.0f * L0 + 2.0f * h0;
+            const PointHash highHash(high, badR);
+            std::vector<uint32_t> found;
+            for (size_t i = 0; i < tipCenters.size(); ++i) {
+                highHash.near(tipCenters[i], found);
+                for (uint32_t k : found)
+                    if (glm::length(high[k] - tipCenters[i]) < badR) {
+                        bad.push_back(tipCenters[i]);
+                        break;
+                    }
+            }
+            for (size_t i = 0; i < tipApex.size(); ++i) {
+                bool keep = false;
+                for (const vec3& c : bad) keep |= glm::length(c - tipApex[i]) < 3.0f * L0 + 4.0f * h0;
+                if (!keep) tipApex.erase(tipApex.begin() + long(i--));
+            }
+            if (!bad.empty()) {
+                const float tipR = tune("SF_QR2_TIPR", 5.0f) * h0;
+                const uint32_t nt = uint32_t(proxy.T.size());
+                if (fs.guideAngle.size() != nt) {
+                    fs.guideAngle.assign(nt, std::numeric_limits<float>::quiet_NaN());
+                    fs.guideWeight.assign(nt, 0.0f);
+                }
+                for (uint32_t t = 0; t < nt; ++t) {
+                    const glm::uvec3 tri = proxy.T[t];
+                    const vec3 c = (proxy.P[tri.x] + proxy.P[tri.y] + proxy.P[tri.z]) / 3.0f;
+                    for (const vec3& tp : bad) {
+                        const float d = glm::length(tp - c), x = d / tipR, w = std::exp(-2.0f * x * x);
+                        if (d > 2.0f * tipR || w <= fs.guideWeight[t]) continue;
+                        fs.guideAngle[t] = std::atan2(glm::dot(tp - c, frames.e2[t]), glm::dot(tp - c, frames.e1[t]));
+                        fs.guideWeight[t] = w;
+                    }
+                }
+                if (timing) std::fprintf(stderr, "  v2 %zu sharp tips with a singularity of index 2/4 or more: field points at them\n", bad.size());
+                if (!solveCrossField(smooth, sframes, scurv, fs, field, isCancelled)) return false;
+            }
+        } else
+            tipApex.clear();
     }
     out.singularities = field.singularities;
     mark("cross field");
     if (timing) std::fprintf(stderr, "  v2 proxy %zu triangles, %zu singularities\n", proxy.T.size(), field.singularities);
+    // The grid map's cost grows faster than its singularities (each adds integer unknowns and seams to eliminate), and
+    // a field with more than one per few quads is noise, not a layout (a sphere has 8, a head some hundreds): stop here
+    // rather than run without limit (gh#226: 690k on a grainy sculpt held the bar at 52% for good).
+    if (double(field.singularities) > std::max(1000.0, wantQuads * double(tune("SF_QR2_MAXSING", 0.25f)))) {
+        out.why = "field too noisy";
+        return false;
+    }
     if (std::getenv("SF_QR2_FIELD_ONLY")) {
         out.why = "field only";
         return false;
@@ -1495,7 +1839,9 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
         GridMap map;
         map.wantQuads = wantQuads * countFix;
         smooth.size = proxy.size;
-        if (!solveGridMap(smooth, sframes, field, map, isCancelled)) {
+        const float from = at; // (0.55, or 0.7 for the second attempt): the map takes the next 0.15
+        if (!solveGridMap(smooth, sframes, field, map, isCancelled,
+                          [&](float f) { at = from + 0.15f * std::floor(20.0f * f) / 20.0f; })) {
             if (cancelled) return false;
             out.why = "map";
             return false;
@@ -1664,6 +2010,28 @@ bool remeshPieceOnce(const WorkMesh& piece, int axis, double wantQuads, const QR
             }
         }
         if (timing && untangled) std::fprintf(stderr, "  v2 untangled %zu vertex moves\n", untangled);
+    }
+    // Sharp tips: quads converge before the point (a quad's corner can't sit on a needle's end), so the needle's last
+    // vertex goes onto the apex and the quads behind it stretch after it, back on the sculpt.
+    for (const vec3& apex : tipApex) {
+        uint32_t end = 0;
+        for (uint32_t v = 1; v < qp.size(); ++v)
+            if (glm::length(qp[v] - apex) < glm::length(qp[end] - apex)) end = v;
+        const vec3 gap = qp.empty() ? vec3(0.0f) : apex - qp[end];
+        const float g = glm::length(gap);
+        if (g < 0.05f * h0 || g > 8.0f * h0) continue;
+        const vec3 from = qp[end];
+        const float R = 3.0f * g + h0;
+        for (uint32_t v = 0; v < qp.size(); ++v) {
+            const float d = glm::length(qp[v] - from);
+            if (d >= R || (!planeVerts.empty() && std::abs(qp[v][axis]) < 0.05f * h0)) continue;
+            const float w = (1.0f - d / R) * (1.0f - d / R);
+            SurfaceHit hit;
+            qp[v] += w * gap;
+            if (v != end && surface.closestPoint(qp[v], 2.0f * h0 + g, hit)) qp[v] = hit.position;
+        }
+        qp[end] = apex;
+        if (timing) std::fprintf(stderr, "  v2 sharp tip: needle end moved %.2f h0 onto the apex\n", double(g / h0));
     }
     for (uint32_t v : planeVerts) { // onto the sculpt, then exactly onto the plane (a symmetric sculpt meets it there)
         for (int it = 0; it < 3; ++it) {

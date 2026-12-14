@@ -1,24 +1,30 @@
 // SculptForge - open source digital sculpting
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Texture Map sub-palette (Tool palette): texture painting on UVs (core/Texture.h). Auto UV unwraps the
-// SubTool on a worker thread (core/AutoUv.h, xatlas); New gives it a 1K-8K texture, after which the Paint
+// Texture Image sub-palette (Tool palette): texture painting on UVs (core/Texture.h). Auto UV unwraps the
+// Part on a worker thread (core/AutoUv.h, xatlas); New gives it a 1K-8K texture, after which the Paint
 // brush, Rgb sculpting, fills and the Paint Layers palette work on the texture (the Vertex / Texture toggle
-// switches back). Polypaint <-> Texture convert, Import / Export load and save PNGs, Show UVs draws the
+// switches back). Vertex paint <-> Texture convert, Import / Export load and save PNGs, Show UVs draws the
 // texture with the UV layout over it. Everything but Auto UV and the file dialogs goes through commands,
 // so it is undoable and scriptable.
 #include "app/App.h"
+#include "app/NativeDialog.h"
 #include "app/Demo.h"
 #include "app/Ui.h"
+#include "app/TextureSizeCombo.h"
 
-#include "core/Polypaint.h"
+#include "core/VertexPaint.h"
 #include "core/TextureTransfer.h"
 
 #include <IconsLucide.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <atomic>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <thread>
 #include <utility>
 #include <unordered_map>
@@ -27,9 +33,9 @@ namespace sf {
 
 namespace {
 
-constexpr const char* kPath = "Tool > Texture Map";
-constexpr int kSizes[] = {1024, 2048, 4096, 8192};
-constexpr const char* kSizeLabels[] = {"1K", "2K", "4K", "8K"};
+constexpr const char* kPath = "Tool > Texture Image";
+constexpr const int* kSizes = ui::kTextureSizes; // 1K, 2K, 4K, 8K, 16K (opt-in)
+constexpr int kLastSize = ui::kTextureSizeCount - 1;
 
 // File dialogs answer on another thread: they leave the chosen path here for pollAutoUv.
 enum TextureFile { kExportTexture, kImportTexture };
@@ -40,6 +46,18 @@ struct TextureDialog {
 TextureDialog g_dialogs[2];
 std::mutex g_fileMutex;
 std::vector<std::pair<TextureFile, std::string>> g_files;
+
+// A big texture's PNG export runs on a worker over a shared snapshot of the texture (an edit meanwhile copies it first:
+// mutableTexture), with progress and Cancel; small ones go through the texture_export command as ever.
+constexpr int kBackgroundExportSide = 8192;
+struct ExportJob {
+    std::future<bool> done;
+    std::shared_ptr<std::atomic<float>> progress = std::make_shared<std::atomic<float>>(0.0f);
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::string> error = std::make_shared<std::string>();
+    std::string path;
+};
+std::unique_ptr<ExportJob> g_exportJob;
 
 const SDL_DialogFileFilter kPngFilter[] = {{"PNG image", "png"}};
 const SDL_DialogFileFilter kImageFilters[] = {{"Images", "png;jpg;jpeg;tga;bmp;psd"}, {"All files", "*"}};
@@ -110,15 +128,15 @@ void App::registerTextureUiActions() {
     add("draw.paint_vertex", "Vertex", "Draw", [this] { runCommand("paint_target", {{"target", std::string("vertex")}}); },
         [this] { return !paintsTexture(doc_.mesh); }, textured,
         "Paint into the vertices (vertex paint): the colour resolution is the mesh's. Shown when the Part has a "
-        "texture (Tool > Texture Map).");
+        "texture (Tool > Texture Image).");
     add("draw.paint_texture", "Texture", "Draw", [this] { runCommand("paint_target", {{"target", std::string("texture")}}); },
         [this] { return paintsTexture(doc_.mesh); }, textured,
         "Paint into the Part's texture: the colour resolution comes from the texture, not the mesh. The Paint "
         "brush, Rgb sculpting, fills and Paint Layers all work on it.");
-    // Shown on the top shelf and in the Color palette while painting a SubTool that has no texture yet.
+    // Shown on the top shelf and in the Color palette while painting a Part that has no texture yet.
     add("draw.new_texture", "New Texture", "Draw", [this] { startNewTexture(); }, nullptr,
         [this] { return !autoUv_ && doc_.mesh.triangleCount() > 0; },
-        "Start texture painting: give the Part a texture (the size chosen in Tool > Texture Map, 2K by default) "
+        "Start texture painting: give the Part a texture (the size chosen in Tool > Texture Image, 2K by default) "
         "so paint goes into texels instead of vertices, and the detail comes from the texture, not the mesh. "
         "Without UVs, Auto UV unwraps the model first (in the background, with its progress in the status bar).",
         "texture_create");
@@ -131,26 +149,33 @@ void App::registerTextureUiActions() {
         "Replaces existing UVs (undoable). Runs in the background; big meshes can take a minute or more.",
         "uv_auto");
     add("texture.new", "New Texture", kPath,
-        [this] { runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, 3)])}}); },
+        [this] { runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, kLastSize)])}}); },
         nullptr, [this] { return doc_.mesh.hasUvs(); },
         "Give the Part a texture of the chosen size to paint into (white). Needs UVs: Auto UV makes them. "
         "Replaces an existing texture (undoable).",
         "texture_create");
     add("texture.show_uvs", "Show UVs", kPath, [this] { showUvView_ = !showUvView_; }, [this] { return showUvView_; },
         [this] { return doc_.mesh.hasUvs(); }, "Show the texture with the UV layout drawn over it, below these buttons.");
-    add("texture.from_polypaint", "Vertex Paint > Texture", kPath, [this] { runCommand("texture_from_polypaint"); }, nullptr,
+    add("texture.from_vertexpaint", "Vertex Paint > Texture", kPath, [this] { runCommand("texture_from_vertexpaint"); }, nullptr,
         [this] { return doc_.mesh.hasUvs() && doc_.mesh.hasColors(); },
         "Bake the vertex paint (all paint layers) into the active texture layer. Makes a 2K texture if there is none.",
-        "texture_from_polypaint");
-    add("texture.to_polypaint", "Texture > Vertex Paint", kPath, [this] { runCommand("polypaint_from_texture"); }, nullptr,
+        "texture_from_vertexpaint");
+    add("texture.ignore_vertex_color", "Ignore vertex colour", kPath,
+        [this] { runCommand("texture_ignore_vertex_color", {{"ignore", !doc_.mesh.texture->ignoreVertexColor}}); },
+        [this] { return hasTexture(doc_.mesh) && doc_.mesh.texture->ignoreVertexColor; }, textured,
+        "Leave the Part's vertex colours out while it has a texture. They multiply the texture's colour otherwise, so a "
+        "texture baked from the vertex paint (Vertex Paint > Texture) looks twice as dark with the vertex paint still on. "
+        "Off: as before. Saved in the project.",
+        "texture_ignore_vertex_color");
+    add("texture.to_vertexpaint", "Texture > Vertex Paint", kPath, [this] { runCommand("vertexpaint_from_texture"); }, nullptr,
         textured,
         "Copy the texture into the vertex paint of every vertex (detail finer than the mesh is lost).",
-        "polypaint_from_texture");
+        "vertexpaint_from_texture");
     add("texture.export", "Export Texture...", kPath,
-        [this] { SDL_ShowSaveFileDialog(onTextureFile, &g_dialogs[kExportTexture], window_, kPngFilter, 1, nullptr); },
+        [this] { sf::dialogs::saveFile(onTextureFile, &g_dialogs[kExportTexture], window_, kPngFilter, 1, nullptr); },
         nullptr, textured, "Save the texture (every visible layer composited) as a PNG image.", "texture_export");
     add("texture.import", "Import Texture...", kPath,
-        [this] { SDL_ShowOpenFileDialog(onTextureFile, &g_dialogs[kImportTexture], window_, kImageFilters, 2, nullptr, false); },
+        [this] { sf::dialogs::openFile(onTextureFile, &g_dialogs[kImportTexture], window_, kImageFilters, 2, nullptr, false); },
         nullptr, [this] { return doc_.mesh.hasUvs(); },
         "Load an image as the Part's texture (replacing its layers; undoable).", "texture_import");
     add("texture.delete", "Delete Texture", kPath, [this] { runCommand("texture_delete"); }, nullptr,
@@ -181,28 +206,43 @@ void App::startNewTexture() {
         textureAfterAutoUv_ = autoUv_ != nullptr; // pollAutoUv makes the texture when the UVs are in
         return;
     }
-    runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, 3)])}});
+    runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, kLastSize)])}});
 }
 
-void App::startAutoUv() {
+CommandResult App::startAutoUvCommand(const Args& a) {
+    if (doc_.mesh.triangleCount() == 0) return {false, "There is no mesh to unwrap"};
+    if (autoUv_) return {false, "Auto UV is already running"};
+    // (resolution as the core command reads it: core/TextureCommands.cpp)
+    const int res = a.contains("resolution") ? int(argNumber(a, "resolution", kDefaultTextureSize))
+                    : doc_.mesh.texture       ? std::max(doc_.mesh.texture->width, doc_.mesh.texture->height)
+                                              : kDefaultTextureSize;
+    startAutoUv(res, argBool(a, "keep_texture", true), true);
+    return {true, "Auto UV: unwrapping " + std::to_string(doc_.mesh.triangleCount()) + " triangles in the background"};
+}
+
+void App::startAutoUv(int resolution, bool keepTexture, bool command) {
     if (autoUv_ || doc_.mesh.triangleCount() == 0) return;
+    commandResult_.reset();
     auto job = std::make_unique<AutoUvJob>();
+    job->keepTexture = keepTexture;
+    job->command = command;
     job->progress = std::make_shared<std::atomic<float>>(0.0f);
     job->cancel = std::make_shared<std::atomic<bool>>(false);
     job->result = std::make_shared<AutoUvResult>();
     job->error = std::make_shared<std::string>();
-    job->subtool = doc_.activeSubtoolInfo().id;
+    job->part = doc_.activePartInfo().id;
     job->triangles = doc_.mesh.triangleCount();
-    const int res = doc_.mesh.texture ? std::max(doc_.mesh.texture->width, doc_.mesh.texture->height)
-                                      : kSizes[std::clamp(textureSizeChoice_, 0, 3)];
+    const int res = resolution > 0       ? resolution
+                    : doc_.mesh.texture ? std::max(doc_.mesh.texture->width, doc_.mesh.texture->height)
+                                        : kSizes[std::clamp(textureSizeChoice_, 0, kLastSize)];
     std::promise<bool> promise;
     job->done = promise.get_future();
-    std::thread([promise = std::move(promise), positions = doc_.mesh.positions, triangles = doc_.mesh.triangles, res,
+    std::thread([promise = std::move(promise), positions = doc_.mesh.positions, triangles = doc_.mesh.triangles, mates = autoUvQuadMates(doc_.mesh), res,
                  progress = job->progress, cancel = job->cancel, result = job->result, error = job->error]() mutable {
         const bool ok = computeAutoUv(positions, triangles, res, *result, *error, [&](float f) {
             progress->store(f);
             return !cancel->load();
-        });
+        }, mates);
         promise.set_value(ok);
     }).detach();
     autoUv_ = std::move(job);
@@ -215,39 +255,92 @@ void App::pollAutoUv() {
         std::lock_guard lock(g_fileMutex);
         files.swap(g_files);
     }
-    for (const auto& [kind, path] : files)
+    for (const auto& [kind, path] : files) {
+        if (kind == kExportTexture && hasTexture(doc_.mesh) && !g_exportJob &&
+            std::max(doc_.mesh.texture->width, doc_.mesh.texture->height) >= kBackgroundExportSide) {
+            auto job = std::make_unique<ExportJob>();
+            job->path = path;
+            std::promise<bool> promise;
+            job->done = promise.get_future();
+            std::thread([promise = std::move(promise), snapshot = doc_.mesh.texture, path, progress = job->progress,
+                         cancel = job->cancel, error = job->error]() mutable {
+                const bool ok = saveTexturePng(*snapshot, path, *error, [&](float f) {
+                    progress->store(f);
+                    return !cancel->load();
+                });
+                snapshot.reset();
+                promise.set_value(ok);
+                wakeMainLoop();
+            }).detach();
+            g_exportJob = std::move(job);
+            status_ = "Exporting the texture...";
+            continue;
+        }
         runCommand(kind == kExportTexture ? "texture_export" : "texture_import", {{"path", path}});
+    }
+    if (g_exportJob) {
+        if (g_exportJob->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            status_ = "Exporting the texture: " + std::to_string(int(g_exportJob->progress->load() * 100.0f)) + "%";
+        } else {
+            const std::unique_ptr<ExportJob> job = std::move(g_exportJob);
+            const bool ok = job->done.get();
+            status_ = ok ? "Saved the texture to " + job->path
+                         : *job->error == "Cancelled" ? std::string("Texture export cancelled") : "Texture export failed: " + *job->error;
+        }
+    }
 
     if (!autoUv_) return;
-    if (autoUv_->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+    // Cancel: xatlas only looks at it between its stages (the charts stage is most of the time), so the job is
+    // dropped now; the detached worker owns copies of what it reads and its result goes nowhere.
+    const bool cancelled = autoUv_->cancel->load();
+    if (!cancelled && autoUv_->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
         status_ = "Auto UV: " + std::to_string(int(autoUv_->progress->load() * 100.0f)) + "%";
         return;
     }
+    if (jobWaitsForStroke()) return; // (the result lands when the stroke ends)
     const std::unique_ptr<AutoUvJob> job = std::move(autoUv_);
     const bool makeTexture = std::exchange(textureAfterAutoUv_, false);
+    // The uv_auto command's result, for whoever waits on it (console, AI link, UI test) and the console's log.
+    auto finish = [&](bool ok, const std::string& message) {
+        status_ = message;
+        if (!job->command) return;
+        commandResult_ = CommandResult{ok, message};
+        console_.print(ok ? Console::Kind::Result : Console::Kind::Error, message);
+        console_.seenStatus(status_);
+        if (!ok) SDL_Log("uv_auto failed: %s", message.c_str());
+    };
+    if (cancelled) {
+        textureAfterAutoUv_ = false;
+        finish(false, "Auto UV was cancelled");
+        return;
+    }
     if (!job->done.get()) {
-        status_ = *job->error;
+        finish(false, *job->error);
         return;
     }
-    // The SubTool it unwrapped may be inactive now, or changed topology meanwhile.
+    // The Part it unwrapped may be inactive now, or changed topology meanwhile.
     int index = -1;
-    for (int i = 0; i < doc_.subtoolCount(); ++i)
-        if (doc_.subtools[size_t(i)].id == job->subtool) index = i;
-    if (index < 0 || doc_.subtoolMesh(index).triangleCount() != job->triangles) {
-        status_ = "Auto UV skipped: the mesh changed while it was being unwrapped";
+    for (int i = 0; i < doc_.partCount(); ++i)
+        if (doc_.parts[size_t(i)].id == job->part) index = i;
+    if (index < 0 || doc_.partMesh(index).triangleCount() != job->triangles) {
+        finish(false, "Auto UV skipped: the mesh changed while it was being unwrapped");
         return;
     }
-    if (index != doc_.activeSubtool) doc_.selectSubtool(index);
-    if (doc_.sculptor.strokeActive()) endStroke();
+    const JobPart part(*this, index);
     Mesh m = doc_.mesh;
     // A painted texture and its layers move onto the new UVs, in the same undo step (core/TextureTransfer.h).
-    const std::string note = setUvsKeepingTexture(m, std::move(job->result->uvs));
+    const std::string note = setUvsKeepingTexture(m, std::move(job->result->uvs), job->keepTexture);
     doc_.replaceMeshUndoable(std::move(m), "Auto UV");
     uvLinesKey_ = 0;
+    uvEditorChanged();
     updateTitle();
     const std::string islands = "Auto UV: " + std::to_string(job->result->charts) + " UV islands";
+    if (job->command) {
+        finish(true, islands + note);
+        return;
+    }
     if (makeTexture && !hasTexture(doc_.mesh)) {
-        runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, 3)])}});
+        runCommand("texture_create", {{"size", std::to_string(kSizes[std::clamp(textureSizeChoice_, 0, kLastSize)])}});
         if (hasTexture(doc_.mesh)) status_ = islands + ", new " + std::to_string(doc_.mesh.texture->width / 1024) +
                                              "K texture: paint goes into it";
         return;
@@ -262,15 +355,18 @@ void App::drawTextureMapContents() {
 
     // Status line: UVs, texture size, where paint goes.
     if (autoUv_) {
-        ImGui::ProgressBar(autoUv_->progress->load(), ImVec2(-1, 0), "Unwrapping...");
+        ImGui::ProgressBar(autoUv_->progress->load(), ImVec2(half, 0), tr("Unwrapping..."));
         ui::HelpText("Auto UV", nullptr, "Unwrapping the Part in the background; you can keep working.", kPath);
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Cancel##autouv"), ImVec2(-1, 0))) autoUv_->cancel->store(true);
     } else if (!m.hasUvs()) {
-        ImGui::TextDisabled("No UVs: Auto UV makes them");
+        ImGui::TextDisabled("%s", tr("No UVs: Auto UV makes them"));
     } else if (!hasTexture(m)) {
-        ImGui::TextDisabled("UVs, no texture yet");
+        ImGui::TextDisabled("%s", tr("UVs, no texture yet"));
     } else {
         const PaintTexture& t = *m.texture;
-        ImGui::TextDisabled("%dx%d texture, %d layer%s", t.width, t.height, int(t.layers.size()) + 1, t.layers.empty() ? "" : "s");
+        ImGui::TextDisabled(tr(t.layers.empty() ? "%dx%d texture, %d layer" : "%dx%d texture, %d layers"), t.width, t.height,
+                            int(t.layers.size()) + 1);
     }
 
     ui::ActionButton(*this, "texture.auto_uv", ImVec2(half, 0));
@@ -279,31 +375,67 @@ void App::drawTextureMapContents() {
     ui::ActionButton(*this, "ui.uv_editor", ImVec2(-1, 0), ui::Look::IconLabel);
 
     ImGui::SetNextItemWidth(half);
-    ImGui::Combo("##texsize", &textureSizeChoice_, kSizeLabels, 4);
+    const int sizeLayers = doc_.mesh.texture ? int(doc_.mesh.texture->layers.size()) : 0;
+    ui::TextureSizeCombo(
+        "##texsize", &textureSizeChoice_, [sizeLayers](int size) { return textureSizeProblem(size, sizeLayers); },
+        ui::kTextureSizeCount, [sizeLayers](int size) { return textureSizeNote(size, sizeLayers); });
     ui::HelpText("Texture size", nullptr,
                  "Size of a new texture: 1K, 2K (the default), 4K or 8K texels square. Bigger holds finer paint and uses "
                  "more memory (8K: 256 MB per layer).",
                  kPath);
     ImGui::SameLine();
     ui::ActionButton(*this, "texture.new", ImVec2(-1, 0));
+    {
+        ImGui::PushTextWrapPos(0.0f);
+        // What the chosen big size is for and costs, on screen while it is chosen.
+        if (const std::string note = textureSizeNote(kSizes[std::clamp(textureSizeChoice_, 0, kLastSize)], sizeLayers); !note.empty())
+            ImGui::TextDisabled("%s", note.c_str());
+        // Once a 16K stroke has been slow: what helps, for as long as the Part carries that texture.
+        if (slowTextureHint_ && hasTexture(m) && std::max(m.texture->width, m.texture->height) >= kLargeTextureSize)
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s", textureSlowHint().c_str());
+        ImGui::PopTextWrapPos();
+    }
 
+    if (hasTexture(m) && renderer_.textureRejected(doc_.meshKey(doc_.activePart))) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s",
+                           tr("This graphics chip rejected drawing the texture on the model. Painting still goes into the texture "
+                              "(see it in the UV view or export it). Help > Copy log to clipboard shows what failed."));
+        ImGui::PopTextWrapPos();
+    } else if (hasTexture(m) && renderer_.textureNotShown(doc_.meshKey(doc_.activePart))) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s",
+                           tr("This graphics chip cannot show the texture on a model this dense. Painting still goes into the texture "
+                              "(see it in the UV view or export it); lower the triangle count to see it on the model."));
+        ImGui::PopTextWrapPos();
+    }
     if (hasTexture(m)) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Paint into");
+        ImGui::TextDisabled("%s", tr("Paint into"));
         ImGui::SameLine();
+        ImGui::PushID("paint_into_texture"); // (the panels share a tray: one ID scope each)
         ui::Segmented(*this, {"draw.paint_vertex", "draw.paint_texture"});
+        ImGui::PopID();
     }
-    ui::ActionButton(*this, "texture.from_polypaint", ImVec2(half, 0));
+    ui::ActionButton(*this, "texture.from_vertexpaint", ImVec2(half, 0));
     ImGui::SameLine();
-    ui::ActionButton(*this, "texture.to_polypaint", ImVec2(-1, 0));
+    ui::ActionButton(*this, "texture.to_vertexpaint", ImVec2(-1, 0));
+    if (hasTexture(m) && m.hasColors()) ui::ActionButton(*this, "texture.ignore_vertex_color", ImVec2(-1, 0));
     ui::ActionButton(*this, "texture.import", ImVec2(half, 0));
     ImGui::SameLine();
-    ui::ActionButton(*this, "texture.export", ImVec2(-1, 0));
+    if (g_exportJob) {
+        ImGui::ProgressBar(g_exportJob->progress->load(), ImVec2(half * 0.5f, 0));
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Cancel##texexport"), ImVec2(-1, 0))) g_exportJob->cancel->store(true);
+    } else {
+        ui::ActionButton(*this, "texture.export", ImVec2(-1, 0));
+    }
     ui::ActionButton(*this, "texture.delete", ImVec2(half, 0));
     if (hasTexture(m)) {
         ImGui::SameLine();
-        ImGui::Checkbox("Show texture", &renderSettings_.showTexture);
+        ImGui::Checkbox(tr("Show texture"), &renderSettings_.showTexture);
         ui::HelpAction(*this, "view.texture");
+        perTriangleNote();
     }
 
     // UV view: the texture (or a dark square) with the UV layout over it, v = 0 at the bottom.
@@ -311,10 +443,10 @@ void App::drawTextureMapContents() {
         const float side = ImGui::GetContentRegionAvail().x;
         const ImVec2 p = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const GLuint tex = hasTexture(m) ? renderer_.paintTexture(doc_.activeSubtoolInfo().id) : 0;
+        const GLuint tex = hasTexture(m) ? renderer_.paintTexture(doc_.meshKey(doc_.activePart)) : 0;
         if (tex) dl->AddImage(ImTextureID(uintptr_t(tex)), p, ImVec2(p.x + side, p.y + side), ImVec2(0, 1), ImVec2(1, 0));
         else dl->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32(40, 40, 46, 255));
-        const uint64_t key = (uint64_t(doc_.activeSubtoolInfo().id) << 40) ^ uint64_t(uintptr_t(m.uvs.data())) ^ m.uvs.size();
+        const uint64_t key = (uint64_t(doc_.activePartInfo().id) << 40) ^ uint64_t(uintptr_t(m.uvs.data())) ^ m.uvs.size();
         if (key != uvLinesKey_) {
             uvLines_ = uvLayoutLines(m);
             uvLinesKey_ = key;

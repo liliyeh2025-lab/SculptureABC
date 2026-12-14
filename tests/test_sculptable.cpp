@@ -13,7 +13,9 @@
 #include "core/Texture.h"
 #include "core/ThreadPool.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 using namespace sf;
 
@@ -310,9 +312,9 @@ TEST(sculptable_command_head) {
     const CommandResult r = reg.execute(d, "splat_to_mesh", {{"detail", 128.0}, {"target", 2500.0}});
     std::printf("  %s\n", r.message.c_str());
     CHECK(r.ok);
-    CHECK(d.subtoolCount() == 3); // the starting sphere (hidden), the scan (hidden), the result
-    CHECK(d.activeSubtool == 2 && d.activeSubtoolInfo().name == "Test Head");
-    CHECK(!d.subtools[0].visible && !d.subtools[1].visible && d.subtools[1].name == "Test Head Scan");
+    CHECK(d.partCount() == 3); // the starting sphere (hidden), the scan (hidden), the result
+    CHECK(d.activePart == 2 && d.activePartInfo().name == "Test Head");
+    CHECK(!d.parts[0].visible && !d.parts[1].visible && d.parts[1].name == "Test Head Scan");
     const TopologyReport t = topologyReport(d.mesh);
     CHECK(t.manifold() && t.boundaryEdges == 0 && t.quadFraction() > 0.97f);
     CHECK(t.faces > 1500 && t.faces < 4000);
@@ -338,7 +340,7 @@ TEST(sculptable_stages_and_landmarks) {
     CHECK(reg.execute(d, "splat_test_capture", {{"count", 100000.0}}).ok);
     const CommandResult scan = reg.execute(d, "splat_to_mesh", {{"detail", 112.0}, {"stage", std::string("scan")}, {"target", 2500.0}});
     CHECK(scan.ok && scan.message.find("landmarks {") != std::string::npos);
-    CHECK(d.activeSubtoolInfo().name == "Test Head Scan" && d.mesh.hasColors() && !d.qremeshGuides.empty());
+    CHECK(d.activePartInfo().name == "Test Head Scan" && d.mesh.hasColors() && !d.qremeshGuides.empty());
     // Nudge: face_guides with landmarks moved, then finish.
     const std::string json = scan.message.substr(scan.message.find('{'));
     FaceLandmarks lm;
@@ -346,14 +348,22 @@ TEST(sculptable_stages_and_landmarks) {
     CHECK(faceLandmarksFromJson(json, lm, err));
     lm.mouthCorner[0].x -= 0.03f;
     lm.mouthCorner[1].x += 0.03f;
+    // (A Fold guide drawn on the Part stays when the face guides are made again.)
+    QRemeshGuide fold;
+    fold.fold = true;
+    fold.points = {glm::vec3(0.0f), glm::vec3(0.1f, 0.0f, 0.0f), glm::vec3(0.2f, 0.0f, 0.0f)};
+    d.qremeshGuides.push_back(fold);
     const CommandResult fg = reg.execute(d, "face_guides", {{"landmarks", faceLandmarksJson(lm)}, {"target", 2500.0}});
     CHECK(fg.ok && fg.message.find("loops") != std::string::npos);
+    CHECK(foldGuideCount(d.qremeshGuides) == 1);
+    d.qremeshGuides.erase(std::remove_if(d.qremeshGuides.begin(), d.qremeshGuides.end(), [](const QRemeshGuide& g) { return g.fold; }),
+                          d.qremeshGuides.end());
     const size_t guides = d.qremeshGuides.size();
     CHECK(guides >= 4);
     const CommandResult fin = reg.execute(d, "splat_to_mesh", {{"stage", std::string("finish")}, {"target", 2500.0}});
     CHECK(fin.ok);
-    CHECK(d.activeSubtoolInfo().name == "Test Head" && d.qremeshGuides.size() == guides);
-    CHECK(!d.subtools[size_t(d.findSubtool("Test Head Scan"))].visible);
+    CHECK(d.activePartInfo().name == "Test Head" && d.qremeshGuides.size() == guides);
+    CHECK(!d.parts[size_t(d.findPart("Test Head Scan"))].visible);
     CHECK(topologyReport(d.mesh).quadFraction() > 0.97f && d.mesh.hasColors());
     // Bad arguments.
     CHECK(!reg.execute(d, "splat_to_mesh", {{"preset", std::string("huge")}}).ok);
@@ -386,7 +396,7 @@ TEST(sculptable_texture_and_levels) {
     std::printf("  handle samples %zu, orange %zu\n", handle, orange);
     CHECK(handle > 10 && orange * 10 >= handle * 8);
     // The top level follows the scan: no vertex further than 2 voxels from it.
-    const Mesh& scan = d.subtoolMesh(d.findSubtool("Test Mug Scan"));
+    const Mesh& scan = d.partMesh(d.findPart("Test Mug Scan"));
     BVH bvh;
     bvh.build(scan);
     std::vector<uint32_t> found;
@@ -413,4 +423,42 @@ TEST(sculptable_deterministic) {
     CHECK(a.scan.positions == b.scan.positions && a.scan.colors == b.scan.colors);
     CHECK(a.mesh.positions == b.mesh.positions && a.mesh.triangles == b.mesh.triangles && a.mesh.colors == b.mesh.colors);
     CHECK(a.guides.size() == b.guides.size());
+}
+
+// A smooth curve stays smooth: no voxel terraces (they read as contour rings on a forehead). On a dense sphere
+// capture at the default Detail, face normals follow the sphere's and the surface keeps its radius.
+TEST(sculptable_surface_no_terraces) {
+    const SplatCloud c = makeTestCapture(makeIcosphere(6), TestCaptureOptions{400000});
+    SplatSurfaceOptions o; // Detail 256, smoothing 6
+    Mesh m;
+    std::string err;
+    CHECK(splatSurface(c, o, m, err));
+    CHECK(watertight(m));
+    const glm::vec3 centre = m.bounds().center();
+    std::vector<float> tilt; // degrees between each face normal and the sphere's normal there
+    double r = 0, r2 = 0;
+    for (const glm::uvec3& t : m.triangles) {
+        const glm::vec3 a = m.positions[t.x], b = m.positions[t.y], d = m.positions[t.z];
+        const glm::vec3 n = glm::cross(b - a, d - a);
+        if (glm::length(n) < 1e-12f) continue;
+        const glm::vec3 radial = glm::normalize((a + b + d) / 3.0f - centre);
+        tilt.push_back(glm::degrees(std::acos(std::clamp(glm::dot(glm::normalize(n), radial), -1.0f, 1.0f))));
+    }
+    for (const glm::vec3& p : m.positions) {
+        const double l = glm::length(p - centre);
+        r += l;
+        r2 += l * l;
+    }
+    r /= double(m.vertexCount());
+    const double rms = std::sqrt(std::max(0.0, r2 / double(m.vertexCount()) - r * r));
+    std::sort(tilt.begin(), tilt.end());
+    double mean = 0;
+    for (float a : tilt) mean += a;
+    mean /= double(tilt.size());
+    const float p99 = tilt[tilt.size() * 99 / 100];
+    std::printf("  no_terraces: tilt mean %.2f p99 %.2f deg, radius %.4f rms %.5f (voxel %.4f)\n", mean, p99, r, rms,
+                2.08 / 256.0);
+    CHECK(std::abs(r - 1.0) < 0.02);
+    CHECK(mean < 2.3); // a 0/1 solid: 2.95 and 9.91; the density's crossing: 1.83 and 5.26
+    CHECK(p99 < 6.5);
 }

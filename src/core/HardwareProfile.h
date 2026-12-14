@@ -22,6 +22,7 @@
 // (core/FrameGovernor.h) adjusts the render budgets at run time.
 #pragma once
 
+#include "core/HardwareTier.h"
 #include "core/Json.h"
 
 #include <cstdint>
@@ -41,6 +42,9 @@ enum class ProfileTier { Software, Laptop, Workstation };
 const char* tierName(ProfileTier tier); // "Software", "Laptop", "Workstation"
 // Also accepts "llvmpipe" / "safe" (Software), "budget" (Laptop) and "monster" (Workstation), in any case.
 bool tierFromName(const std::string& name, ProfileTier& out);
+// SF_HW_SIMULATE=floor: run with the floor tier's budgets (docs/design/perf-moonshots.md §0: an integrated GPU,
+// GL 3.3, 4 cores) on a faster machine, to measure what such a computer gets. Budgets only, not the GPU's speed.
+bool simulatedFloorTier();
 
 // What the computer is. GPU fields stay empty / 0 where no OpenGL context was probed (sculptforge-cli).
 struct HardwareInfo {
@@ -59,10 +63,17 @@ struct HardwareInfo {
     std::vector<std::string> simd; // what the CPU supports: "sse4.2", "avx2", "avx512f", "neon", "sve"
     std::string simdBuild;        // what this build was compiled to use, e.g. "sse2", "avx2", "neon"
     std::string appVersion;
+    std::string driverEnv;        // what the app set for the driver before OpenGL started (core/DriverEnv.h), "" = nothing
 };
 
+// Logical threads this process can use: the C++ library's count, and on Windows every processor group's (the library
+// counts the current group). SF_CPU_THREADS=N pretends the machine has N (tests).
+int detectLogicalThreads();
 // Fills the machine fields (os, cpu, cpuThreads, ramMB, simd, simdBuild, appVersion).
 void probeSystem(HardwareInfo& info);
+// Processor time this process has used so far, every thread's (user + system), in seconds. Not std::clock(): on
+// Windows that is wall time, so an idle app read as 100 % of a core.
+double processCpuSeconds();
 // Classifies the GPU from its OpenGL strings: Software (llvmpipe, softpipe, SwiftShader, Microsoft Basic Render,
 // GDI Generic, Apple Software Renderer), Unified (Apple GPUs, including Asahi Linux), Integrated (Intel UHD / Iris /
 // Xe, AMD APUs whose name has no model number) or Discrete (NVIDIA GeForce / Quadro / RTX, AMD Radeon RX / Pro,
@@ -114,6 +125,12 @@ struct ProfileOverrides {
     int targetFps = 0;
     bool governor = true;                 // the adaptive frame governor (off: the budgets stay as set)
     int draftBrush = 0;                   // TierConfig::draftBrushMode: 0 automatic, 1 always, 2 never
+    std::string level;                    // hardware tier (core/HardwareTier.h): "" = automatic, else a hwTierName()
+    // Kept by "Back to automatic" (choices, not tuning): not counted by any().
+    std::string compute;                  // "" / "auto", "cpu", "gpu" (Preferences > Performance > Compute)
+    std::string gpu;                      // the graphics card: "" = Auto, else a GpuAdapter::id (next start)
+    bool turbo = false;                   // Turbo (View > Turbo): remembered per machine
+    std::string tierCardFor;              // the machines the first-run tier card was put away on (tierCardKey, ';' between)
     bool any() const;
 };
 
@@ -126,7 +143,18 @@ struct HardwareProfile {
     PerformanceSettings settings; // the tier's settings with the overrides applied
     PerformanceSettings automatic; // before the overrides
     ProfileOverrides overrides;
+    HwTierDetection detected;    // the hardware tier the machine carries, and why
+    HwTier hwTier = HwTier::Floor; // the tier in effect (detected, or set by hand / SF_HW_SIMULATE)
 };
+
+// The machine, for the first-run tier card: the GPU, its memory and the RAM (a driver update doesn't count).
+std::string tierCardKey(const HardwareInfo& hw);
+// The card was put away on this machine: `seen` (ProfileOverrides::tierCardFor) names it, the same GPU with memory
+// sizes within a GB (a size the driver reports either side of a half GB; video memory not reported matches). A laptop with two GPUs that starts on
+// either one keeps both (#161: the card came back on every start).
+bool tierCardSeen(const std::string& seen, const HardwareInfo& hw);
+// `seen` with this machine added (the newest first; the last four machines).
+std::string rememberTierCard(const std::string& seen, const HardwareInfo& hw);
 
 // Maps what was detected and measured to a tier and its settings. Deterministic: the same inputs give the same
 // profile. With nothing measured (skipped, or no GPU numbers) it falls back to the memory sizes and the probe's

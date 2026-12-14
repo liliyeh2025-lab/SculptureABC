@@ -25,6 +25,8 @@ using GLchar = char;
 using GLubyte = unsigned char;
 using GLsizeiptr = std::ptrdiff_t;
 using GLintptr = std::ptrdiff_t;
+using GLuint64 = uint64_t;
+using GLsync = struct __GLsync*;
 
 constexpr GLenum GL_FALSE = 0;
 constexpr GLenum GL_TRUE = 1;
@@ -87,6 +89,8 @@ constexpr GLenum GL_TEXTURE_BUFFER = 0x8C2A;
 constexpr GLenum GL_MAX_TEXTURE_BUFFER_SIZE = 0x8C2B;
 constexpr GLenum GL_R32UI = 0x8236;
 constexpr GLenum GL_RG32F = 0x8230;
+constexpr GLenum GL_RG = 0x8227;
+constexpr GLenum GL_MAX_TEXTURE_SIZE = 0x0D33;
 constexpr GLenum GL_GEOMETRY_SHADER = 0x8DD9;
 constexpr GLenum GL_SRGB8_ALPHA8 = 0x8C43;
 constexpr GLenum GL_LINEAR_MIPMAP_LINEAR = 0x2703;
@@ -98,9 +102,12 @@ constexpr GLbitfield GL_MAP_WRITE_BIT = 0x0002;
 constexpr GLbitfield GL_MAP_INVALIDATE_BUFFER_BIT = 0x0008;
 constexpr GLenum GL_UNSIGNED_SHORT = 0x1403;
 constexpr GLenum GL_CULL_FACE = 0x0B44;
+constexpr GLenum GL_FRONT = 0x0404;
+constexpr GLenum GL_BACK = 0x0405;
 constexpr GLenum GL_R16UI = 0x8234;
 constexpr GLenum GL_RED_INTEGER = 0x8D94;
 constexpr GLenum GL_R16I = 0x8233;
+constexpr GLenum GL_RG16F = 0x822F;
 constexpr GLenum GL_RGBA32UI = 0x8D70;
 constexpr GLbitfield GL_MAP_INVALIDATE_RANGE_BIT = 0x0004;
 constexpr GLbitfield GL_DEPTH_BUFFER_BIT = 0x0100;
@@ -113,20 +120,24 @@ constexpr GLbitfield GL_COLOR_BUFFER_BIT = 0x4000;
     X(void, Scissor, GLint, GLint, GLsizei, GLsizei)                                         \
     X(void, Enable, GLenum)                                                                  \
     X(void, Disable, GLenum)                                                                 \
+    X(void, CullFace, GLenum)                                                                \
     X(void, DepthFunc, GLenum)                                                               \
     X(void, DepthMask, GLboolean)                                                            \
     X(void, ColorMask, GLboolean, GLboolean, GLboolean, GLboolean)                           \
+    X(void, DrawBuffers, GLsizei, const GLenum*)                                             \
     X(void, BlendFunc, GLenum, GLenum)                                                       \
     X(void, PolygonMode, GLenum, GLenum)                                                     \
     X(void, PolygonOffset, GLfloat, GLfloat)                                                 \
     X(const GLubyte*, GetString, GLenum)                                                     \
     X(void, Finish, void)                                                                    \
+    X(void, Flush, void)                                                                     \
     X(GLenum, GetError, void)                                                                \
     X(void, GenBuffers, GLsizei, GLuint*)                                                    \
     X(void, DeleteBuffers, GLsizei, const GLuint*)                                           \
     X(void, BindBuffer, GLenum, GLuint)                                                      \
     X(void, BufferData, GLenum, GLsizeiptr, const void*, GLenum)                             \
     X(void, BufferSubData, GLenum, GLintptr, GLsizeiptr, const void*)                        \
+    X(void, GetBufferSubData, GLenum, GLintptr, GLsizeiptr, void*)                           \
     X(void, GenVertexArrays, GLsizei, GLuint*)                                               \
     X(void, DeleteVertexArrays, GLsizei, const GLuint*)                                      \
     X(void, BindVertexArray, GLuint)                                                         \
@@ -174,6 +185,7 @@ constexpr GLbitfield GL_COLOR_BUFFER_BIT = 0x4000;
     X(void, BlitFramebuffer, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) \
     X(void, FramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint)                    \
     X(void, TexBuffer, GLenum, GLenum, GLuint)                                               \
+    X(void, GetBufferParameteriv, GLenum, GLenum, GLint*)                                    \
     X(void, VertexAttribIPointer, GLuint, GLint, GLenum, GLsizei, const void*)               \
     X(void, VertexAttribDivisor, GLuint, GLuint)                                             \
     X(void, DrawArraysInstanced, GLenum, GLint, GLsizei, GLsizei)                            \
@@ -193,7 +205,31 @@ constexpr GLbitfield GL_COLOR_BUFFER_BIT = 0x4000;
     X(void, DrawElementsBaseVertex, GLenum, GLsizei, GLenum, const void*, GLint)             \
     X(void*, MapBufferRange, GLenum, GLintptr, GLsizeiptr, GLbitfield)                       \
     X(GLboolean, UnmapBuffer, GLenum)                                                        \
+    X(void, CopyBufferSubData, GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr)               \
+    X(GLsync, FenceSync, GLenum, GLbitfield)                                                 \
+    X(GLenum, ClientWaitSync, GLsync, GLbitfield, GLuint64)                                  \
+    X(void, DeleteSync, GLsync)                                                              \
     X(void, MultiDrawElementsBaseVertex, GLenum, const GLsizei*, GLenum, const void* const*, GLsizei, const GLint*)
+
+using GLDEBUGPROC = void(SF_GLAPI*)(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message,
+                                    const void* userParam);
+
+// Optional (GL 4.4 / GL_ARB_buffer_storage; macOS stops at 4.1; GL 4.3 / ES 3.2 debug output): null when missing.
+#define SF_GL_OPTIONAL(X)                                          \
+    X(void, BufferStorage, GLenum, GLsizeiptr, const void*, GLbitfield) \
+    X(void, DebugMessageCallback, GLDEBUGPROC, const void*)
+constexpr GLenum GL_DEBUG_OUTPUT = 0x92E0;
+constexpr GLenum GL_DEBUG_TYPE_ERROR = 0x824C;
+constexpr GLenum GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR = 0x824E;
+
+constexpr GLenum GL_COPY_READ_BUFFER = 0x8F36;
+constexpr GLenum GL_COPY_WRITE_BUFFER = 0x8F37;
+constexpr GLenum GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+constexpr GLbitfield GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
+constexpr GLenum GL_TIMEOUT_EXPIRED = 0x911B;
+constexpr GLenum GL_WAIT_FAILED = 0x911D;
+constexpr GLbitfield GL_MAP_PERSISTENT_BIT = 0x0040;
+constexpr GLbitfield GL_MAP_COHERENT_BIT = 0x0080;
 
 namespace gl {
 
@@ -201,6 +237,7 @@ namespace gl {
     using PFN_##name = ret(SF_GLAPI*)(__VA_ARGS__);      \
     extern PFN_##name name;
 SF_GL_FUNCTIONS(SF_GL_DECLARE)
+SF_GL_OPTIONAL(SF_GL_DECLARE)
 #undef SF_GL_DECLARE
 
 using GenericProc = void (*)();
@@ -208,5 +245,43 @@ using ProcLoader = GenericProc (*)(const char* name);
 
 // Returns the name of the first missing function, or nullptr on success.
 const char* load(ProcLoader loader);
+
+// The buffer-texture limit the renderer reads (GL_MAX_TEXTURE_BUFFER_SIZE, in texels) and the most texels one buffer of the
+// micro renderer holds (`natural`, 2^26): the driver's, or less while a UI test script has lowered it (`gl_limits`, tests only,
+// no setting or environment reaches it), so the path a mesh past a small GPU's limits takes runs on CI's.
+GLint maxTextureBufferTexels();
+uint32_t bufferChunkTexels(uint32_t natural);
+void setTestTexelLimit(uint32_t texels); // 0: the driver's limits
+// Buffer textures made (TexBuffer) past that limit since start: a driver may reject the draw that reads one (Mali-G72: GL error
+// 0x0501, "glTexBuffer ... extends beyond the allocated buffer"). The UI value texbuffer_over_limit; each one is logged once.
+uint32_t texBufferOverLimit();
+bool testTexelLimitSet(); // a UI test lowered the limit (the renderer then also checks its buffer sampler units, Renderer::bind)
+// Tests only (gl_limits reject_textured=1): the first textured draw of a Part counts as one the driver rejected with an error.
+void setTestRejectTextured(bool reject);
+
+// The driver's own words for what it rejects (KHR_debug, core in ES 3.2 and GL 4.3): errors and undefined behaviour go to the
+// log, the first 40 different ones, each with the call it came from. On in the ES build (Mali-G72, 11-22: "GL error 0x0501" and
+// no word of which call); elsewhere with SF_GL_DEBUG=1. Needs a current context.
+void enableDebugLog();
+bool testRejectTextured();
+bool testTinyGpu(); // a test lowered the limit to 256 texels or less: no 2D-texture fallback either (a texture then cannot be shown)
+// Partial buffer updates as GPU copies (render/BufferUpload.h): on Mesa's OpenGL over D3D12, whose glBufferSubData into
+// busy texture buffers removes the device; elsewhere BufferSubData (copies cost large micro strokes a third of their frame
+// rate on Mesa/Apple, 11-17). setTestCopyUploads: 1/0 forces it (`gl_limits copies=`, tests only), -1 the driver's.
+bool copyUploads();
+void setTestCopyUploads(int copies);
+// Can this context still draw offscreen (a 4x4 framebuffer completes, no GL error)? false once the GPU dropped the device
+// (Mesa's OpenGL over D3D12: "D3D12: Removing Device"). Clears pending GL errors first.
+bool contextHealthy();
+
+// The OpenGL ES 3.0 tier (iPad, and ES drivers before 3.2): texture buffers stand in as 2D textures 4096 texels wide (the
+// shaders' texelFetch on them is rewritten), the base vertex of a draw re-points the vertex array's attributes, and what has
+// no stand-in (geometry shaders, gl_PrimitiveID: face group colours, the texture preview, the wireframe's fade) is left out
+// by the renderer. SF_GLES_LEVEL=300 runs this tier on any driver, desktop GL included (tests: tests/render_matrix). Set by load().
+bool es30Tier();
+
+// The window's own framebuffer when it is not 0 (the iPad: SDL's UIKit view draws into a framebuffer object of its own).
+// Set before load(): binding framebuffer 0 then binds that one, so the renderer's "back to the window" works unchanged.
+void setWindowFramebuffer(GLuint framebuffer);
 
 } // namespace gl
